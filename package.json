@@ -11,7 +11,11 @@
     "package": "bash scripts/package.sh",
     "eval": "cargo run --release --manifest-path evals/Cargo.toml --",
     "package:windows": "bash scripts/package-windows.sh",
-    "icons": "node scripts/icons.mjs"
+    "icons": "node scripts/icons.mjs",
+    "release:check": "node scripts/release.mjs check",
+    "release:prepare": "node scripts/release.mjs prepare",
+    "release:draft": "node scripts/release.mjs draft",
+    "release:verify": "node scripts/release.mjs verify"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

@@ -43,6 +43,9 @@ jobs:
       - name: Check UI formatting (Prettier)
         run: npm exec --no -- prettier --check "src/**/*.{ts,tsx,css}" tests
 
+      - name: Check desktop versions and preview release notes
+        run: npm run release:check
+
       - name: Check Rust formatting across all crates
         run: |
           cargo fmt --check --manifest-path core/Cargo.toml
@@ -55,7 +58,9 @@ jobs:
           for script in scripts/*.mjs; do
             node --check "$script"
           done
-          bash -n scripts/*.sh
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
           shellcheck scripts/*.sh
 
       - name: Lint GitHub Actions workflows (actionlint)

@@ -27,11 +27,13 @@ Spellcraft is a small menu bar (macOS) and system tray (Windows) app. It rewrite
 
 ## Install
 
-Spellcraft has no public download yet. Use an installer you've been given, or [build one yourself](#build-from-source).
+Check [GitHub Releases](https://github.com/AwaleSagar/spell-craft/releases) for published builds and see [what changed](CHANGELOG.md). If no release is visible to you, [build from source](#build-from-source).
+
+Download the installer for your computer and `SHA256SUMS` from the same release. Before opening the installer, run `shasum -a 256 <file>` on macOS or `Get-FileHash -Algorithm SHA256 <file>` in PowerShell, replacing `<file>` with the download path. Check that the hash matches the line for your file. If it differs, stop and download again.
 
 ### macOS
 
-1. Open `Spellcraft-arm64.dmg` and drag **Spellcraft** to **Applications**.
+1. On Apple silicon, open the `_arm64.dmg` download and drag **Spellcraft** to **Applications**.
 2. Open it. The build isn't notarized, so if macOS blocks it, go to **System Settings › Privacy & Security** and choose **Open Anyway**.
 3. Choose **Add API Key…** and paste your OpenRouter key. It's stored in your Keychain.
 4. Choose **Grant Access…** and turn Spellcraft on under **Accessibility**. This lets it read your selection and replace it. If macOS asks, quit Spellcraft from the menu bar and reopen it.
@@ -39,7 +41,7 @@ Spellcraft has no public download yet. Use an installer you've been given, or [b
 
 ### Windows
 
-1. Run `Spellcraft_0.2.0_x64-setup.exe`. It installs for your user only and may download the WebView2 runtime. Windows may warn about an unknown publisher, because the current build uses a development certificate.
+1. Run the `_x64-setup.exe` download. It installs for your user only and may download the WebView2 runtime. Windows may warn about an unknown publisher because the current build uses a development certificate.
 2. Open **Spellcraft** from Start and enter your OpenRouter key. It's stored in Windows Credential Manager.
 3. Look for the teal quill in the system tray.
 
@@ -127,11 +129,13 @@ More detail: [app compatibility and test coverage](docs/verification.md) · [Win
 
 ## Build from source
 
-You need Rust, Node.js 24 and npm, plus Xcode on macOS.
+See [Contributing](CONTRIBUTING.md) for setup and tests on both platforms. On a Mac with Rust, Node.js 24, npm and Xcode, run
 
 ```bash
 npm ci
 npm run package
 ```
 
-This creates `src-tauri/target/release/bundle/dmg/Spellcraft-<arch>.dmg` for your Mac. To build the Windows installer from a Mac, see [docs/windows.md](docs/windows.md). For development, run `npm run tauri -- dev`. Tests, the eval harness and CI are described in [evals/README.md](evals/README.md) and [.github/workflows/ci.yml](.github/workflows/ci.yml).
+This creates `src-tauri/target/release/bundle/dmg/Spellcraft-<arch>.dmg` for your Mac. On Windows, use `npm ci` and `npm run tauri -- build --bundles nsis -- --locked` for a local unsigned build. For development, run `npm run tauri -- dev`.
+
+Maintainers can [build a signed Windows installer from macOS](docs/windows.md) and [prepare and verify a GitHub release](docs/releasing.md).
