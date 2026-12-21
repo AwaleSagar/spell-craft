@@ -11,26 +11,54 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Accessibility,
   Check,
   CheckCircle2,
   ChevronDown,
   CircleAlert,
+  Coins,
+  Cpu,
   Eye,
   EyeOff,
+  KeyRound,
+  Keyboard,
   LoaderCircle,
   LockKeyhole,
+  MessageCircleQuestionMark,
+  MousePointer2,
+  Power,
   RefreshCw,
   Settings as Gear,
   ShieldCheck,
   X,
+  type LucideIcon,
 } from "lucide-react";
 import logo from "./mark.svg";
 import { diffWords } from "./diff";
 import { LINT_TIP, needsTip } from "./lint";
 import "./style.css";
+import "./windows.css";
 
 const windows = navigator.platform.startsWith("Win");
-if (windows) document.documentElement.classList.add("windows");
+if (windows) {
+  const root = document.documentElement;
+  root.classList.add("windows");
+  // WebView2 doesn't consistently expose the user's Fluent accent shades.
+  const refreshAccent = async () => {
+    try {
+      const colors = await invoke<[string, string] | null>("accent_colors");
+      if (colors) {
+        root.style.setProperty("--accent-light", colors[0]);
+        root.style.setProperty("--accent-dark", colors[1]);
+      }
+    } catch {
+      // Keep the Fluent defaults outside the desktop runtime.
+    }
+  };
+  void refreshAccent();
+  window.addEventListener("focus", refreshAccent);
+}
+const nativeSwitch = !windows && "switch" in document.createElement("input");
 
 type Profile = "general" | "chat" | "coding" | "image" | "human";
 type Mode = "polish" | "clarify" | "spec" | "shorten";
@@ -119,17 +147,29 @@ const models: Record<string, string> = {
   "mistralai/mistral-5-nano": "Mistral 5 Nano",
   "z-ai/glm-5.3-flash": "GLM-5.3 Flash",
 };
+function Wordmark() {
+  return (
+    <span className="wordmark">
+      <img src={logo} alt="" draggable={false} />
+      Spellcraft
+    </span>
+  );
+}
+
 function Row({
+  icon: Icon,
   title,
   desc,
   children,
 }: {
+  icon?: LucideIcon;
   title: string;
   desc: ReactNode;
   children: ReactNode;
 }) {
   return (
     <section className="row">
+      {windows && Icon && <Icon className="row-icon" size={18} aria-hidden />}
       <div className="label">
         <strong>{title}</strong>
         <p>{desc}</p>
@@ -147,15 +187,36 @@ function Toggle({
   label: string;
   toggle: () => void;
 }) {
+  if (nativeSwitch) {
+    return (
+      <input
+        type="checkbox"
+        role="switch"
+        aria-label={label}
+        ref={(node) => {
+          node?.setAttribute("switch", "");
+        }}
+        checked={checked}
+        onChange={toggle}
+      />
+    );
+  }
   return (
-    <button
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={toggle}
-    >
-      <i />
-    </button>
+    <>
+      {windows && (
+        <span aria-hidden className="switch-label">
+          {checked ? "On" : "Off"}
+        </span>
+      )}
+      <button
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={toggle}
+      >
+        <i />
+      </button>
+    </>
   );
 }
 function Shortcut({
@@ -282,6 +343,7 @@ function CreditsRow({
   const label = on ? "Hide credits" : "Show credits";
   return (
     <Row
+      icon={Coins}
       title="Remaining credits"
       desc={
         !credits
@@ -508,9 +570,15 @@ function Preferences() {
     }
   }, [setup]);
   if (!s)
-    return <main className="waiting">{error || "Opening Spellcraft…"}</main>;
+    return (
+      <main className="waiting">
+        <Wordmark />
+        {error || "Opening…"}
+      </main>
+    );
   const key = (
     <Row
+      icon={KeyRound}
       title="OpenRouter API key"
       desc={
         s.connected ? (
@@ -521,7 +589,7 @@ function Preferences() {
           )
         ) : (
           <>
-            Spellcraft uses your own key.{" "}
+            Rewrites use your OpenRouter credits.{" "}
             <button className="link" onClick={() => configure("keys")}>
               Get a key
             </button>
@@ -535,17 +603,24 @@ function Preferences() {
         </button>
       )}
       <button className="push" onClick={() => configure("key")}>
-        {s.connected ? "Change Key…" : "Add API Key…"}
+        {s.connected
+          ? windows
+            ? "Change key…"
+            : "Change Key…"
+          : windows
+            ? "Add API key…"
+            : "Add API Key…"}
       </button>
     </Row>
   );
   const access = !windows && (
     <Row
+      icon={Accessibility}
       title="Accessibility access"
       desc={
         s.access
           ? "Spellcraft can read and replace selected text."
-          : "Required to read and replace selected text in other apps."
+          : "Allow Spellcraft to read and replace selected text."
       }
     >
       {s.access ? (
@@ -562,10 +637,11 @@ function Preferences() {
   );
   const shortcut = (
     <Row
+      icon={Keyboard}
       title="Keyboard shortcut"
       desc={
         s.registered ? (
-          "Select a prompt in a supported app, then press this shortcut."
+          "Click the keys to record a different shortcut."
         ) : (
           <span className="danger">
             This shortcut is in use. Click it to record another.
@@ -577,7 +653,7 @@ function Preferences() {
     </Row>
   );
   const modelRow = (
-    <Row title="Model" desc="Used for every rewrite.">
+    <Row icon={Cpu} title="Model" desc="Used for every rewrite.">
       {custom ? (
         <form
           onSubmit={(e) => {
@@ -619,7 +695,9 @@ function Preferences() {
             </option>
           ))}
           {!(s.model in models) && <option value={s.model}>{s.model}</option>}
-          <option value="custom">Custom Model…</option>
+          <option value="custom">
+            {windows ? "Custom model…" : "Custom Model…"}
+          </option>
         </select>
       )}
     </Row>
@@ -632,79 +710,104 @@ function Preferences() {
             <img src={logo} alt="" />
             <h1>Set up Spellcraft</h1>
             <p>
-              Select a rough prompt in any app, press your shortcut, and get a
-              clearer one in its place.
+              Select a draft and press your shortcut. Review the rewrite before
+              you copy or replace it.
             </p>
           </>
         )}
       </header>
       <div className="form">
         {setup ? (
-          <div className="group">
-            {key}
-            {access}
-            {shortcut}
-          </div>
-        ) : (
           <>
             <div className="group">
               {key}
-              {s.connected && (
-                <CreditsRow
-                  key={keyChanges}
-                  on={s.credits}
-                  save={(on) => configure("credits", String(on))}
-                  fail={fail}
-                />
-              )}
-              {modelRow}
-              <Row
-                title="Clarifying questions"
-                desc="Offers one-click answers when a prompt leaves something open."
-              >
-                <Toggle
-                  label="Clarifying questions"
-                  checked={s.gaps}
-                  toggle={() => configure("gaps", String(!s.gaps))}
-                />
-              </Row>
-            </div>
-            <div className="group">
               {access}
               {shortcut}
-              {!windows && (
+            </div>
+            {windows && (
+              <section className="example">
+                <h2 className="group-title">Example rewrite</h2>
+                <dl>
+                  <dt>Draft</dt>
+                  <dd>compare these two plans</dd>
+                  <dt>Clarify</dt>
+                  <dd>
+                    Compare the two plans side by side. Highlight differences in
+                    cost, features, and limits.
+                  </dd>
+                </dl>
+              </section>
+            )}
+          </>
+        ) : (
+          <>
+            <section>
+              <h2 className="group-title">Rewriting</h2>
+              <div className="group">
+                {key}
+                {s.connected && (
+                  <CreditsRow
+                    key={keyChanges}
+                    on={s.credits}
+                    save={(on) => configure("credits", String(on))}
+                    fail={fail}
+                  />
+                )}
+                {modelRow}
                 <Row
-                  title="Floating Enhance button"
+                  icon={MessageCircleQuestionMark}
+                  title="Clarifying questions"
+                  desc="Offers one-click answers when a prompt leaves something open."
+                >
+                  <Toggle
+                    label="Clarifying questions"
+                    checked={s.gaps}
+                    toggle={() => configure("gaps", String(!s.gaps))}
+                  />
+                </Row>
+              </div>
+            </section>
+            <section>
+              <h2 className="group-title">
+                {windows ? "Shortcuts and startup" : "Shortcuts and Startup"}
+              </h2>
+              <div className="group">
+                {access}
+                {shortcut}
+                {!windows && (
+                  <Row
+                    icon={MousePointer2}
+                    title="Floating Enhance button"
+                    desc={
+                      s.floating && !s.access
+                        ? "Grant Accessibility access to use this."
+                        : "Shows a button next to selected text in supported apps."
+                    }
+                  >
+                    <Toggle
+                      label="Floating Enhance button"
+                      checked={s.floating}
+                      toggle={() => configure("floating", String(!s.floating))}
+                    />
+                  </Row>
+                )}
+                <Row
+                  icon={Power}
+                  title="Launch at login"
                   desc={
-                    s.floating && !s.access
-                      ? "Grant Accessibility access to use this."
-                      : "Shows a button next to selected text in supported apps."
+                    windows
+                      ? "Keeps Spellcraft in the system tray after you sign in."
+                      : "Keeps Spellcraft in the menu bar after you sign in."
                   }
                 >
                   <Toggle
-                    label="Floating Enhance button"
-                    checked={s.floating}
-                    toggle={() => configure("floating", String(!s.floating))}
+                    label="Launch at login"
+                    checked={s.login}
+                    toggle={() => configure("login", String(!s.login))}
                   />
                 </Row>
-              )}
-            </div>
-            <div className="group">
-              <Row
-                title="Launch at login"
-                desc={
-                  windows
-                    ? "Keeps Spellcraft in the system tray after you sign in."
-                    : "Keeps Spellcraft in the menu bar after you sign in."
-                }
-              >
-                <Toggle
-                  label="Launch at login"
-                  checked={s.login}
-                  toggle={() => configure("login", String(!s.login))}
-                />
-              </Row>
-            </div>
+              </div>
+            </section>
             <Spellbook settings={s} configure={configure} />
             <Destinations settings={s} configure={configure} />
           </>
@@ -727,17 +830,21 @@ function Preferences() {
           <span className="note">
             {setup ? <ShieldCheck size={14} /> : <LockKeyhole size={14} />}
             {setup
-              ? "Only the text you choose is sent to OpenRouter."
+              ? "Your prompt goes to OpenRouter. Spellcraft keeps no prompt history."
               : "Settings are saved on this device."}
           </span>
         )}
         {setup ? (
           <button className="push default" onClick={() => configure("finish")}>
-            {s.connected ? "Finish Setup" : "Continue to Settings"}
+            {s.connected
+              ? windows
+                ? "Finish setup"
+                : "Finish Setup"
+              : "Continue to Settings"}
           </button>
         ) : (
           <button className="push" onClick={() => invoke("manual")}>
-            New Prompt…
+            {windows ? "New prompt…" : "New Prompt…"}
           </button>
         )}
       </footer>
@@ -799,7 +906,10 @@ function DestinationMenu({
               ),
             ];
             const at = items.indexOf(document.activeElement as HTMLElement);
-            if (e.key === "Escape") {
+            if (e.key === "Home" || e.key === "End") {
+              e.preventDefault();
+              items[e.key === "Home" ? 0 : items.length - 1]?.focus();
+            } else if (e.key === "Escape") {
               // Closes the menu only, not the popup.
               e.stopPropagation();
               close();
@@ -837,7 +947,20 @@ function DestinationMenu({
 }
 function Modes({ mode, choose }: { mode: Mode; choose: (m: Mode) => void }) {
   return (
-    <div className="segmented" role="group" aria-label="Mode">
+    <div
+      className="segmented"
+      role="group"
+      aria-label="Mode"
+      onKeyDown={(e) => {
+        // Move focus only. Activating a mode can spend credits.
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        e.preventDefault();
+        const buttons = Array.from(e.currentTarget.querySelectorAll("button"));
+        const i = buttons.indexOf(e.target as HTMLButtonElement);
+        const step = e.key === "ArrowRight" ? 1 : -1;
+        buttons[(i + step + buttons.length) % buttons.length]?.focus();
+      }}
+    >
       {modeList.map((m, i) => (
         <button
           key={m}
@@ -1051,7 +1174,7 @@ function Popup() {
   return (
     <main className="popup">
       <header data-tauri-drag-region>
-        <span>Spellcraft</span>
+        <Wordmark />
         <button
           className="icon"
           title="Settings"
@@ -1157,7 +1280,7 @@ function Popup() {
           <>
             <span className="note">
               <LockKeyhole size={13} />
-              Only this text is sent
+              Your prompt goes to OpenRouter
             </span>
             <button
               className="push default"

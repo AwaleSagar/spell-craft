@@ -10,11 +10,12 @@
   -webkit-font-smoothing: antialiased;
   --accent: #007aff;
   --accent-text: #fff;
+  --switch-off: #999;
   --link: #0068da;
   --window: #ececec;
   --label: rgb(0 0 0 / 0.85);
-  --secondary: rgb(0 0 0 / 0.5);
-  --tertiary: rgb(0 0 0 / 0.26);
+  --secondary: rgb(0 0 0 / 0.62);
+  --tertiary: #686868;
   --separator: rgb(0 0 0 / 0.1);
   --group: rgb(0 0 0 / 0.03);
   --group-line: rgb(0 0 0 / 0.06);
@@ -35,11 +36,12 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --accent: #0a84ff;
-    --link: #419cff;
+    --link: #72baff;
+    --switch-off: #727272;
     --window: #1e1e1e;
     --label: rgb(255 255 255 / 0.85);
-    --secondary: rgb(255 255 255 / 0.55);
-    --tertiary: rgb(255 255 255 / 0.25);
+    --secondary: rgb(255 255 255 / 0.7);
+    --tertiary: #aeaeae;
     --separator: rgb(255 255 255 / 0.1);
     --group: rgb(255 255 255 / 0.05);
     --group-line: rgb(255 255 255 / 0.07);
@@ -64,7 +66,7 @@
   }
 }
 :root {
-  --focus: color-mix(in srgb, var(--accent) 50%, transparent);
+  --focus: var(--accent);
 }
 * {
   box-sizing: border-box;
@@ -86,6 +88,7 @@ main {
   background: var(--window);
 }
 main.waiting {
+  gap: 10px;
   align-items: center;
   justify-content: center;
   color: var(--secondary);
@@ -108,8 +111,8 @@ button {
   white-space: nowrap;
 }
 :focus-visible {
-  outline: 3px solid var(--focus);
-  outline-offset: 0;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 svg {
   flex-shrink: 0;
@@ -136,27 +139,28 @@ header > *:not(button) {
 }
 /* Settings outgrew the fixed window; the form scrolls above the footer. */
 .preferences .form {
+  gap: 12px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding-bottom: 16px;
 }
 .preferences footer {
-  padding-top: 12px;
+  padding: 12px 20px;
   border-top: 0.5px solid var(--separator);
 }
 .group {
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--group);
   box-shadow: inset 0 0 0 0.5px var(--group-line);
 }
 .row {
   position: relative;
-  min-height: 52px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 6px 12px;
 }
 .row + .row::before {
   content: "";
@@ -210,6 +214,7 @@ header > *:not(button) {
   background: var(--control);
   box-shadow: var(--control-shadow);
 }
+.push:hover:not(:disabled, .default),
 .push:active:not(:disabled) {
   background: var(--control-pressed);
 }
@@ -219,6 +224,9 @@ header > *:not(button) {
   box-shadow:
     0 0.5px 1px rgb(0 0 0 / 0.15),
     inset 0 0 0 0.5px rgb(0 0 0 / 0.06);
+}
+.push.default:hover:not(:disabled) {
+  filter: brightness(1.08);
 }
 .push.default:active:not(:disabled) {
   filter: brightness(0.88);
@@ -246,9 +254,10 @@ select {
 }
 form {
   display: flex;
+  align-items: center;
   gap: 8px;
 }
-input {
+input:where(:not([type="checkbox"])) {
   height: 24px;
   width: 180px;
   padding: 0 8px;
@@ -262,20 +271,24 @@ input {
 input::placeholder,
 textarea::placeholder {
   color: var(--tertiary);
+  opacity: 1;
 }
 
-/* Switch */
-[role="switch"] {
+/* WebKit renders its own switch when available. */
+input[role="switch"] {
+  margin: 0;
+}
+button[role="switch"] {
   width: 36px;
   height: 18px;
   padding: 2px;
   border-radius: 9px;
   justify-content: flex-start;
-  background: var(--track);
+  background: var(--switch-off);
   box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 0.06);
   transition: background-color 0.15s ease-out;
 }
-[role="switch"] i {
+button[role="switch"] i {
   width: 22px;
   height: 14px;
   border-radius: 7px;
@@ -285,11 +298,12 @@ textarea::placeholder {
     0 0 0 0.5px rgb(0 0 0 / 0.06);
   transition: transform 0.15s ease-out;
 }
-[role="switch"][aria-checked="true"] {
+button[role="switch"][aria-checked="true"] {
   background: var(--accent);
 }
-[role="switch"][aria-checked="true"] i {
+button[role="switch"][aria-checked="true"] i {
   transform: translateX(10px);
+  background: var(--accent-text);
 }
 
 /* Keyboard shortcut, drawn as Mac keycaps */
@@ -356,34 +370,50 @@ footer {
   flex-direction: column;
   align-items: center;
   text-align: center;
-  padding: 48px 40px 0;
+  padding: 36px 32px 24px;
 }
 .setup header img {
-  width: 64px;
-  height: 64px;
+  width: 80px;
+  height: 80px;
 }
 .setup h1 {
-  margin-top: 12px;
-  font-size: 20px;
-  line-height: 24px;
+  margin: 8px 0 4px;
+  font-size: 22px;
+  line-height: 28px;
   font-weight: 600;
 }
 .setup header p {
-  margin-top: 6px;
-  max-width: 400px;
+  max-width: 360px;
   color: var(--secondary);
   line-height: 18px;
 }
 .setup .form {
-  padding: 28px 40px 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1px 32px 12px;
+}
+.setup .row {
+  min-height: 60px;
+  padding: 12px 16px;
 }
 .setup footer {
-  padding: 0 40px 24px;
+  padding: 12px 32px 24px;
+}
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+.wordmark img {
+  width: 22px;
+  height: 22px;
 }
 
 /* Popup panel, drawn over native popover vibrancy */
 main.popup {
-  background: transparent;
+  background: var(--window);
+  background: color-mix(in srgb, var(--window) 80%, transparent);
   border-radius: 12px;
   overflow: hidden;
   box-shadow: inset 0 0 0 0.5px var(--panel-line);
@@ -394,12 +424,10 @@ main.popup {
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 0 8px 0 16px;
+  padding: 0 8px 0 14px;
 }
-.popup header span {
+.popup header .wordmark {
   flex: 1;
-  font-weight: 600;
-  color: var(--secondary);
 }
 .output,
 .popup textarea,
@@ -419,7 +447,7 @@ main.popup {
   border: 0;
   resize: none;
   background: transparent;
-  outline: 0 !important;
+  outline: 0;
 }
 .problem {
   display: flex;
@@ -430,6 +458,7 @@ main.popup {
   line-height: 18px;
 }
 .problem strong {
+  color: var(--red);
   font-weight: 600;
 }
 .problem p {
@@ -442,6 +471,7 @@ main.popup {
   color: var(--secondary);
 }
 .popup footer {
+  background: var(--window);
   height: 48px;
   padding: 0 12px 0 16px;
   border-top: 0.5px solid var(--separator);
@@ -461,7 +491,7 @@ main.popup {
 }
 .hint {
   margin-left: 2px;
-  opacity: 0.7;
+  opacity: 0.9;
   font-size: 12px;
 }
 .cursor {
@@ -508,10 +538,13 @@ main.popup {
 .heading {
   padding: 0 12px 6px;
 }
+.group-title {
+  padding: 0 12px 6px;
+}
+.group-title,
 .heading h2 {
   margin: 0;
-  font-size: 13px;
-  line-height: 16px;
+  font: inherit;
   font-weight: 600;
 }
 .heading p {
@@ -570,7 +603,7 @@ main.popup {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 12px 8px 10px;
+  padding: 0 12px 12px 10px;
 }
 .destination {
   position: relative;
@@ -640,10 +673,11 @@ main.popup {
   background: var(--track);
 }
 .segmented button {
-  height: 20px;
-  padding: 0 9px;
+  height: 22px;
+  padding: 0 8px;
   border-radius: 5px;
   font-size: 12px;
+  font-weight: 500;
   color: var(--secondary);
 }
 .segmented button:hover {
@@ -773,8 +807,17 @@ main.popup {
   background: var(--hover);
 }
 
-/* WebView2 has no native popover backdrop. */
-.windows main.popup {
-  background: var(--window);
-  border-radius: 0;
+/* Preserve selection and switch state when Windows replaces brand colors. */
+@media (forced-colors: active) {
+  .push,
+  .chip,
+  button[role="switch"] {
+    border: 1px solid ButtonText;
+  }
+  button[role="switch"] i {
+    background: ButtonText;
+  }
+  button[aria-pressed="true"] {
+    outline: 1px solid Highlight;
+  }
 }

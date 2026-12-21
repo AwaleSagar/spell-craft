@@ -760,7 +760,9 @@ fn main() {
             status,
             act,
             manual,
-            hide_settings
+            hide_settings,
+            #[cfg(windows)]
+            native::accent_colors
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -777,7 +779,12 @@ fn main() {
                 .global_shortcut()
                 .register(prefs.shortcut.as_str())
                 .is_ok();
-            let new = MenuItem::with_id(a, "new", "Enhance prompt…", true, None::<&str>)?;
+            let new_label = if cfg!(windows) {
+                "New prompt…"
+            } else {
+                "New Prompt…"
+            };
+            let new = MenuItem::with_id(a, "new", new_label, true, None::<&str>)?;
             let settings = MenuItem::with_id(a, "settings", "Settings…", true, None::<&str>)?;
             let quit = MenuItem::with_id(a, "quit", "Quit Spellcraft", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(a)?;

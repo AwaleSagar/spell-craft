@@ -1,0 +1,295 @@
+/* WebView2. Use the Windows type ramp, system accent and Fluent control sizes. */
+:root.windows {
+  font:
+    14px/20px "Segoe UI Variable",
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  --accent: var(--accent-light, #005fb8);
+  --link: var(--accent);
+  --window: #f3f3f3;
+  --group: #fbfbfb;
+  --group-line: #0000000f;
+  --label: #1a1a1a;
+  --secondary: #5c5c5c;
+  --tertiary: #666;
+  --control: #fff;
+  --control-pressed: #f3f3f3;
+  --control-shadow: inset 0 0 0 1px #00000012, inset 0 -1px #0002;
+  --key: var(--control);
+  --key-shadow: var(--control-shadow);
+  --focus: var(--label);
+}
+@media (prefers-color-scheme: dark) {
+  :root.windows {
+    --accent: var(--accent-dark, #60cdff);
+    --accent-text: #000;
+    --window: #202020;
+    --group: #2b2b2b;
+    --group-line: #0003;
+    --label: #fff;
+    --secondary: #cecece;
+    --tertiary: #bdbdbd;
+    --control: #383838;
+    --control-pressed: #323232;
+    --control-shadow: inset 0 0 0 1px #ffffff12, inset 0 1px #ffffff0d;
+  }
+}
+.windows {
+  & .setup header {
+    display: grid;
+    grid-template-columns: 64px 1fr;
+    column-gap: 16px;
+    text-align: left;
+    padding: 32px 32px 24px;
+  }
+  & .setup header img {
+    grid-row: span 2;
+    width: 64px;
+    height: 64px;
+  }
+  & .setup h1 {
+    font-size: 28px;
+    line-height: 36px;
+    margin: 0 0 4px;
+  }
+  & .setup header p {
+    max-width: none;
+    line-height: 20px;
+  }
+  & .example {
+    margin-top: 8px;
+  }
+  & .example dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 8px 16px;
+    margin: 0;
+  }
+  & .example dt {
+    color: var(--secondary);
+  }
+  & .example dd {
+    margin: 0;
+  }
+  & .setup .row {
+    min-height: 76px;
+  }
+  & .preferences header {
+    height: 0;
+  }
+  & .preferences .form {
+    padding: 20px 24px;
+    gap: 24px;
+  }
+  & .preferences footer {
+    padding: 12px 24px;
+  }
+  & .heading,
+  & .group-title {
+    padding: 0 0 8px;
+  }
+  & .group {
+    background: none;
+    box-shadow: none;
+    display: grid;
+    gap: 4px;
+  }
+  & .row,
+  & .spell {
+    min-height: 64px;
+    padding: 12px 16px;
+    background: var(--group);
+    border-radius: 4px;
+    border: 1px solid var(--group-line);
+  }
+  & .row::before,
+  & .spell::before {
+    display: none;
+  }
+  & .row-icon {
+    color: var(--label);
+    margin-right: 8px;
+  }
+  & .label p,
+  & .heading p,
+  & .note,
+  & .count,
+  & .gap-label,
+  & .lost,
+  & .pills li {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  & .label p {
+    margin-top: 0;
+  }
+  & .push,
+  & select,
+  & input:not([type="checkbox"]),
+  & .chip,
+  & .spell textarea {
+    border-radius: 4px;
+  }
+  & .push,
+  & select,
+  & input:not([type="checkbox"]) {
+    height: 32px;
+  }
+  & .push {
+    font-weight: 400;
+    min-width: 72px;
+  }
+  & .push:hover:not(:disabled, .default),
+  & .chip:hover:not([aria-pressed="true"]) {
+    background: var(--hover);
+  }
+  & input:not([type="checkbox"]):focus,
+  & .spell textarea:focus {
+    outline: none;
+    box-shadow:
+      inset 0 -2px var(--accent),
+      inset 0 0 0 1px var(--separator);
+  }
+  & .spell textarea[aria-invalid="true"] {
+    box-shadow: inset 0 -2px var(--red);
+  }
+  & .switch-label {
+    color: var(--secondary);
+  }
+  & button[role="switch"] {
+    width: 40px;
+    height: 20px;
+    padding: 4px;
+    border-radius: 10px;
+  }
+  & button[role="switch"][aria-checked="false"] {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--secondary);
+  }
+  & button[role="switch"] i {
+    width: 12px;
+    height: 12px;
+    background: var(--secondary);
+    box-shadow: none;
+  }
+  & button[role="switch"][aria-checked="true"] i {
+    transform: translateX(20px);
+    background: var(--accent-text);
+  }
+  & button[role="switch"]:hover i {
+    box-shadow: 0 0 0 1px currentColor;
+  }
+  & .shortcut kbd {
+    font-family: inherit;
+    font-weight: 400;
+    min-width: 24px;
+    height: 24px;
+    line-height: 24px;
+    border-radius: 4px;
+  }
+  & main.popup {
+    background: var(--group);
+    border-radius: 0;
+  }
+  & .popup header {
+    height: 40px;
+    padding: 0 8px 0 12px;
+  }
+  & .icon {
+    height: 32px;
+    width: 32px;
+    border-radius: 4px;
+  }
+  & .popup header .icon:last-child:hover {
+    background: #c42b1c;
+    color: white;
+  }
+  & .controls {
+    padding-bottom: 8px;
+  }
+  & .menu-button .name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  & .menu-button,
+  & .menu button,
+  & .retry {
+    height: 32px;
+  }
+  & .menu {
+    top: 36px;
+    background: var(--group);
+  }
+  & .menu button:hover,
+  & .menu button:focus-visible {
+    background: var(--hover);
+    color: var(--label);
+  }
+  & .menu button:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  & .menu .check {
+    color: var(--accent);
+  }
+  & .segmented {
+    background: none;
+    padding: 0;
+    gap: 0;
+  }
+  & .segmented button {
+    height: 32px;
+    font-size: 14px;
+    font-weight: 400;
+    position: relative;
+    border-radius: 4px;
+  }
+  & .segmented button:hover {
+    background: var(--hover);
+  }
+  & .segmented button[aria-pressed="true"] {
+    background: transparent;
+    box-shadow: none;
+  }
+  & .segmented button[aria-pressed="true"]::after {
+    content: "";
+    position: absolute;
+    height: 3px;
+    width: 16px;
+    bottom: 0;
+    background: var(--accent);
+    border-radius: 2px;
+  }
+  & .chip {
+    height: 26px;
+  }
+  & input.chip-input:not([type="checkbox"]) {
+    height: 26px;
+  }
+  & .popup footer {
+    height: 52px;
+  }
+  & .popup .push {
+    min-width: 64px;
+  }
+  & .popup textarea:focus {
+    box-shadow: inset 0 -2px var(--accent);
+  }
+}
+
+@media (forced-colors: active) {
+  .windows button[role="switch"] i {
+    background: ButtonText;
+  }
+  .windows button[role="switch"][aria-checked="true"] i {
+    background: Highlight;
+  }
+  .windows :is(input, textarea, select):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .windows .segmented button[aria-pressed="true"]::after {
+    background: Highlight;
+  }
+}

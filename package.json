@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "package": "bash scripts/package.sh",
     "eval": "cargo run --release --manifest-path evals/Cargo.toml --",
-    "package:windows": "bash scripts/package-windows.sh"
+    "package:windows": "bash scripts/package-windows.sh",
+    "icons": "node scripts/icons.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

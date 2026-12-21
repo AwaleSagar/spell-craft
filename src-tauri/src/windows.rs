@@ -23,6 +23,21 @@ use windows_sys::{
     },
 };
 
+// Use the user's contrasting accent shades for light and dark surfaces.
+#[tauri::command]
+pub fn accent_colors() -> Option<[String; 2]> {
+    use windows::UI::ViewManagement::{UIColorType, UISettings};
+    let settings = UISettings::new().ok()?;
+    let hex = |shade| {
+        let color = settings.GetColorValue(shade).ok()?;
+        Some(format!("#{:02x}{:02x}{:02x}", color.R, color.G, color.B))
+    };
+    Some([
+        hex(UIColorType::AccentDark1)?,
+        hex(UIColorType::AccentLight2)?,
+    ])
+}
+
 pub fn trusted() -> bool {
     true
 }

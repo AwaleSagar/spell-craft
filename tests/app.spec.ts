@@ -718,11 +718,12 @@ test("Windows setup, credential status and popup keyboard controls", async ({
   await page.goto("/?windows");
   await expect(page.locator("kbd")).toHaveText(["Ctrl", "Shift", "E"]);
   await expect(page.getByText("Accessibility access")).toHaveCount(0);
-  await page.getByText("Add API Key").click();
+  await page.getByText("Add API key…", { exact: true }).click();
   await expect(
     page.getByText("Saved in Windows Credential Manager."),
   ).toBeVisible();
-  await page.getByText("Finish Setup").click();
+  await expect(page.getByText("Change key…", { exact: true })).toBeVisible();
+  await page.getByText("Finish setup", { exact: true }).click();
   await expect(page.getByText("Floating Enhance button")).toHaveCount(0);
   await expect(page.getByText(/system tray/)).toBeVisible();
   await page.goto("/?popup&windows");
@@ -733,4 +734,92 @@ test("Windows setup, credential status and popup keyboard controls", async ({
     { id: 1, action: "mode", value: "spec" },
     { id: 1, action: "send", value: "write a story" },
   ]);
+});
+
+for (const platform of ["mac", "windows"]) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test(`${platform} ${colorScheme} branding fits the desktop windows`, async ({
+      page,
+    }, info) => {
+      await page.emulateMedia({ colorScheme });
+      const capture = async (name: string) => {
+        if (name !== "settings") {
+          const mark = page.locator("main img");
+          await expect(mark).toBeVisible();
+          await mark.evaluate((img: HTMLImageElement) => img.decode());
+        }
+        await expect(
+          page.locator(
+            name === "settings" ? "footer .push" : "footer .default",
+          ),
+        ).toBeInViewport({
+          ratio: 1,
+        });
+        const overflow = await page
+          .locator("main, .form, .row, .controls, footer")
+          .evaluateAll((elements) =>
+            elements
+              .filter((el) => el.scrollWidth > el.clientWidth)
+              .map((el) => el.className),
+          );
+        expect(overflow).toEqual([]);
+        await page.screenshot({
+          path: info.outputPath(`${platform}-${colorScheme}-${name}.png`),
+        });
+      };
+      await page.goto("/?" + platform);
+      await expect(
+        page.getByRole("heading", { name: "Set up Spellcraft" }),
+      ).toBeVisible();
+      await capture("setup");
+      await page.getByText("Add API Key").click();
+      await page.getByText("Finish Setup").click();
+      await expect(
+        page.getByRole("heading", { name: "Rewriting" }),
+      ).toBeVisible();
+      const widths = await page
+        .locator(".group")
+        .evaluateAll((groups) => groups.map((group) => group.clientWidth));
+      expect(new Set(widths).size).toBe(1);
+      await capture("settings");
+
+      await page.setViewportSize({ width: 438, height: 380 });
+      await page.goto("/?popup&" + platform);
+      await expect(page.getByLabel("Prompt", { exact: true })).toBeVisible();
+      await page
+        .getByLabel("Prompt", { exact: true })
+        .fill("write a project update");
+      await capture("input");
+      await emit(page, {
+        ...ready,
+        profile: "human",
+        app: "Slack",
+        original: "write a project update",
+        text: "Draft a short project update for the team. Summarize what shipped this week, flag any blockers, and list the next steps with an owner for each.",
+        gaps: [{ label: "Tone", options: ["Friendly", "Formal"] }],
+      });
+      await expect(page.getByRole("button", { name: "Replace" })).toBeVisible();
+      await capture("rewrite");
+    });
+  }
+}
+
+test("keyboard navigation previews modes without starting a rewrite", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup&windows");
+  const mode = page.getByRole("group", { name: "Mode" });
+  await mode.getByRole("button", { name: "Clarify" }).press("ArrowRight");
+  await expect(mode.getByRole("button", { name: "Spec" })).toBeFocused();
+  expect(await acts(page)).toEqual([]);
+  await page.keyboard.press("Enter");
+  expect(await acts(page)).toEqual([{ id: 1, action: "mode", value: "spec" }]);
+  await page.getByRole("button", { name: /Destination/ }).click();
+  await page.keyboard.press("End");
+  await expect(page.getByRole("menuitemradio").last()).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(page.getByRole("menuitemradio").first()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: /Destination/ })).toBeFocused();
 });

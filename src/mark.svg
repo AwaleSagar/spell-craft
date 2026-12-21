@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-<defs><linearGradient id="tile" x2="0" y2="1"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#ececee"/></linearGradient></defs>
-<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)"/>
-<rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#000" stroke-opacity=".1"/>
-<path fill="#2a2a2d" d="M300 742Q347 644 390 612C385 559 406 495 437 459L452 512L463 426Q561 311 768 271Q768 380 707 462L616 496L682 491Q614 604 448 635Q563 496 679 374Q495 508 329 759Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="#085c58"/>
+  <g id="glyph">
+    <path fill="#fffdf1" d="M31 96Q35 85 45 74C44 66 47 58 53 51L54 60L58 46Q73 32 98 29Q98 49 88 62L74 67L84 67Q74 80 54 81Q66 61 86 42Q59 59 35 98Q31 101 31 96Z"/>
+    <path fill="#fffdf1" d="M43 98Q55 90 70 90H98L92 98Z"/>
+  </g>
 </svg>
