@@ -1,6 +1,6 @@
 # Spellcraft on Windows x64
 
-Run the signed `Spellcraft_0.2.0_x64-setup.exe` as the Windows user who will run the app. Setup installs under `%LOCALAPPDATA%\Spellcraft`, creates a Start menu shortcut and includes the WebView2 loader. It may need internet access to install the WebView2 runtime. Launch Spellcraft from Start in the signed-in desktop session.
+Run the signed `Spellcraft_<version>_x64-setup.exe` from [Releases](https://github.com/AwaleSagar/spell-craft/releases) as the Windows user who will run the app. Setup installs under `%LOCALAPPDATA%\Spellcraft`, creates a Start menu shortcut and includes the WebView2 loader. It may need internet access to install the WebView2 runtime. Launch Spellcraft from Start in the signed-in desktop session.
 
 ## Using the app
 
@@ -41,20 +41,22 @@ To remove the local trust later, open `certmgr.msc` as that Windows user. Match 
 
 ## Verify a build
 
-Use Windows PowerShell to check the installer before running it and the installed files afterwards.
+Use Windows PowerShell to compare the download hash with `SHA256SUMS` from the same release. Check the installer signature before running it and the installed files afterwards. Substitute the downloaded filename.
 
 ```powershell
-Get-AuthenticodeSignature "$HOME\Downloads\Spellcraft_0.2.0_x64-setup.exe" |
+$installer = "$HOME\Downloads\Spellcraft_0.2.0_x64-setup.exe"
+Get-FileHash -Algorithm SHA256 $installer
+Get-AuthenticodeSignature $installer |
   Select-Object Status, SignerCertificate
 Get-ChildItem "$env:LOCALAPPDATA\Spellcraft" -File |
   Get-AuthenticodeSignature | Select-Object Path, Status, SignerCertificate
 ```
 
-Expect Valid for each file. Launch from Start, verify that the saved key and shortcut survived a restart, and try a disposable selection between distinct words in a standard Windows text box. Check the streamed result, Retry, Copy, Show changes and Replace. Confirm the surrounding words survive, then Undo. Repeat after changing the selection and confirm the original field stays unchanged. For manual input, check Ctrl+Enter and Escape. Live requests use the configured OpenRouter account.
+Expect Valid for each file on the signing test account. Other computers may report an untrusted certificate. Launch from Start, verify that the saved key and shortcut survived a restart, and try a disposable selection between distinct words in a standard Windows text box. Check the streamed result, Retry, Copy, Show changes and Replace. Confirm the surrounding words survive, then Undo. Repeat after changing the selection and confirm the original field stays unchanged. For manual input, check Ctrl+Enter and Escape. Live requests use the configured OpenRouter account.
 
-## Verification on 21 December 2026
+## Earlier local build verification on 21 December 2026
 
-The Mac produced the 0.2.0 x64 NSIS installer. SHA-256 matched after transfer to Windows.
+This record covers an earlier local 0.2.0 x64 NSIS build. Its SHA-256 matched after transfer to Windows. Use the release’s own `SHA256SUMS` for the download.
 
 ```text
 c2c134805ee5be9e2b890531195099bd9ba7a449594ba53af6365be445c82414

@@ -21,3 +21,6 @@ Thumbs.db
 # Playwright
 test-results/
 playwright-report/
+
+# Local release staging
+/release/
