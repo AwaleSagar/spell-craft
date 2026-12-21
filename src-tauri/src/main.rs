@@ -1,3 +1,12 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod native;
+use native::read_key;
 mod prompt;
 mod router;
 use prompt::{Clarification, Gap, Mode, Profile};
@@ -5,7 +14,6 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    ffi::{c_char, c_void, CStr, CString},
     fs,
     sync::{Mutex, OnceLock},
 };
@@ -17,36 +25,6 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-extern "C" {
-    fn sc_setup(trigger: extern "C" fn(), lost: extern "C" fn());
-    fn sc_trusted(prompt: bool) -> bool;
-    fn sc_active() -> bool;
-    fn sc_observe(enabled: bool);
-    fn sc_position(w: *mut c_void);
-    fn sc_clear();
-    fn sc_capture(button: bool) -> *mut c_char;
-    fn sc_context() -> *mut c_char;
-    fn sc_valid(editing: bool) -> bool;
-    fn sc_replace(text: *const c_char) -> i32;
-    fn sc_copy(text: *const c_char) -> bool;
-    fn sc_key() -> *mut c_char;
-    fn sc_manage_key(remove: bool) -> i32;
-    fn sc_link(key: bool);
-    fn free(ptr: *mut c_void);
-}
-
-// Native strings are strdup allocations, consumed exactly once.
-unsafe fn take(ptr: *mut c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-    free(ptr.cast());
-    Some(s)
-}
-fn read_key() -> Option<String> {
-    unsafe { take(sc_key()) }
-}
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
 /// The destination the user picked for an app, remembered by bundle id.
@@ -108,7 +86,12 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             model: "deepseek/deepseek-v4.1-flash-1214".into(),
-            shortcut: "Command+Shift+E".into(),
+            shortcut: if cfg!(windows) {
+                "Control+Shift+E"
+            } else {
+                "Command+Shift+E"
+            }
+            .into(),
             floating: false,
             connected: false,
             onboarded: false,
@@ -192,6 +175,7 @@ struct Context {
     host: String,
     app: String,
 }
+#[cfg(any(test, target_os = "macos"))]
 fn parse_context(raw: &str) -> Context {
     let mut parts = raw.splitn(3, '\n').map(|p| p.trim().to_owned());
     Context {
@@ -267,7 +251,12 @@ impl Session {
         }
         self.view.replace = false;
         self.view.lost = true;
-        self.view.error = if unconfirmed { UNCONFIRMED_MESSAGE } else { NOT_REPLACED_MESSAGE }.into();
+        self.view.error = if unconfirmed {
+            UNCONFIRMED_MESSAGE
+        } else {
+            NOT_REPLACED_MESSAGE
+        }
+        .into();
         true
     }
     /// Replace without a safe target field: the rewrite becomes the popup's own
@@ -288,6 +277,7 @@ impl Session {
         true
     }
 }
+#[derive(Default)]
 struct Runtime {
     prefs: Mutex<Prefs>,
     session: Mutex<Session>,
@@ -326,7 +316,7 @@ fn current(app: &AppHandle) -> Settings {
     let registered = app.global_shortcut().is_registered(prefs.shortcut.as_str());
     Settings {
         prefs,
-        access: unsafe { sc_trusted(false) },
+        access: native::trusted(),
         login: app.autolaunch().is_enabled().unwrap_or(false),
         registered,
     }
@@ -348,19 +338,15 @@ fn configure(
     let state = app.state::<Runtime>();
     let mut p = state.prefs.lock().unwrap().clone();
     match action.as_str() {
-        "access" => unsafe {
-            if !sc_trusted(true) {
-                sc_link(false)
-            }
-            sc_observe(p.floating)
-        },
-        "keys" => unsafe { sc_link(true) },
-        "key" | "remove" => match unsafe { sc_manage_key(action == "remove") } {
+        #[cfg(target_os = "macos")]
+        "access" => native::request_access(p.floating),
+        "keys" => native::keys(),
+        "key" | "remove" => match native::manage_key(action == "remove") {
             0 => return Ok(current(&app)),
             1 => p.connected = true,
             2 => p.connected = false,
             -2 => return Err("Enter a valid OpenRouter API key beginning with sk-or-.".into()),
-            _ => return Err("Keychain could not save this change.".into()),
+            _ => return Err("Could not update the saved key.".into()),
         },
         "model" => {
             if value.len() > 160
@@ -395,11 +381,12 @@ fn configure(
             } else {
                 manager.disable()
             }
-            .map_err(|_| "Check Login Items in System Settings.")?;
+            .map_err(|_| "Could not change the launch at login setting.")?;
         }
+        #[cfg(target_os = "macos")]
         "floating" => {
             p.floating = value == "true";
-            unsafe { sc_observe(p.floating) }
+            native::observe(p.floating)
         }
         "finish" => p.onboarded = true,
         "gaps" => p.gaps = value == "true",
@@ -538,24 +525,15 @@ fn remember(app: &AppHandle, change: impl FnOnce(&mut Prefs)) -> Result<(), Stri
 }
 fn open(app: &AppHandle, button: bool, manual: bool) {
     let state = app.state::<Runtime>();
-    let text = unsafe {
-        if manual {
-            sc_clear();
-            None
-        } else {
-            take(sc_capture(button))
-        }
+    let capture = if manual {
+        None
+    } else {
+        native::capture(button)
     };
-    let replace = text.is_some() && unsafe { sc_valid(true) };
-    let context = text
-        .as_ref()
-        .and_then(|_| unsafe { take(sc_context()) })
-        .map(|raw| parse_context(&raw))
-        .unwrap_or_default();
     {
         let mut s = state.session.lock().unwrap();
         s.reset();
-        if let Some(prompt) = text.filter(|t| !t.trim().is_empty()) {
+        if let Some((prompt, context, replace)) = capture.filter(|(t, _, _)| !t.trim().is_empty()) {
             let prefs = state.prefs.lock().unwrap();
             s.view.profile = prefs.profile_for(&context.bundle, &context.host);
             s.view.mode = prefs.mode_for(s.view.profile);
@@ -566,7 +544,7 @@ fn open(app: &AppHandle, button: bool, manual: bool) {
             s.view.replace = replace;
             run_request(app, &mut s);
         } else {
-            unsafe { sc_clear() };
+            native::clear();
             s.view.profile = Profile::General;
             s.view.mode = state.prefs.lock().unwrap().mode_for(Profile::General);
             s.view.phase = "input";
@@ -579,18 +557,17 @@ fn open(app: &AppHandle, button: bool, manual: bool) {
     // appears; keep it when the user is working in it (its New Prompt button).
     let settings = main_window(app);
     if settings.is_visible().unwrap_or(false)
-        && !(unsafe { sc_active() } && settings.is_focused().unwrap_or(false))
+        && !(native::active() && settings.is_focused().unwrap_or(false))
     {
         let _ = settings.hide();
     }
     let w = panel(app);
     let _ = w.set_always_on_top(true);
-    if let Ok(ptr) = w.ns_window() {
-        unsafe { sc_position(ptr) }
-    }
+    native::position(&w);
     let _ = w.show();
     let _ = w.set_focus();
 }
+#[cfg(target_os = "macos")]
 extern "C" fn activate() {
     if let Some(app) = APP.get() {
         open(app, true, false)
@@ -599,7 +576,8 @@ extern "C" fn activate() {
 // sc_replace results; keep in step with the enum in mac.m.
 const REPLACED: i32 = 1;
 const UNCONFIRMED: i32 = 2;
-const NOT_REPLACED_MESSAGE: &str = "Couldn’t replace the text in the app. Copy the rewrite instead.";
+const NOT_REPLACED_MESSAGE: &str =
+    "Couldn’t replace the text in the app. Copy the rewrite instead.";
 const UNCONFIRMED_MESSAGE: &str =
     "Couldn’t confirm the change. Check the text in the app before pasting, or copy the rewrite.";
 
@@ -642,7 +620,7 @@ fn fit_spacing(original: &str, rewrite: &str) -> String {
 }
 
 fn close_panel(app: &AppHandle) {
-    unsafe { sc_clear() };
+    native::clear();
     let state = app.state::<Runtime>();
     {
         let mut s = state.session.lock().unwrap();
@@ -677,8 +655,8 @@ fn act(app: AppHandle, id: u32, action: String, value: String) -> Result<(), Str
         }
         "check" if !s.view.manual && !s.view.lost && !s.view.phase.is_empty() => {
             drop(s);
-            if !unsafe { sc_valid(false) } {
-                unsafe { sc_clear() };
+            if !native::valid() {
+                native::clear();
                 invalidate();
             }
         }
@@ -715,20 +693,18 @@ fn act(app: AppHandle, id: u32, action: String, value: String) -> Result<(), Str
             rerun(&app, &mut s);
         }
         "copy" if s.view.phase == "ready" => {
-            let result = CString::new(s.view.text.as_str()).map_err(|_| "Invalid text.")?;
-            if !unsafe { sc_copy(result.as_ptr()) } {
+            if !native::copy(&s.view.text) {
                 return Err("Could not copy this rewrite.".into());
             }
         }
         "replace" if s.can_edit(id) => {
             let text = fit_spacing(&s.input, &s.view.text);
-            let result = CString::new(text).map_err(|_| "Invalid text.")?;
             drop(s);
-            let outcome = unsafe { sc_replace(result.as_ptr()) };
+            let outcome = native::replace(&text);
             if outcome == REPLACED {
                 close_panel(&app)
             } else {
-                unsafe { sc_clear() };
+                native::clear();
                 replace_failed(outcome == UNCONFIRMED)
             }
         }
@@ -736,7 +712,7 @@ fn act(app: AppHandle, id: u32, action: String, value: String) -> Result<(), Str
         // terminals, or a selection that changed): edit the rewrite in the popup.
         // Nothing is written to another app and the clipboard is untouched.
         "swap" if s.view.id == id && !s.can_edit(id) && s.swap_into_input() => {
-            unsafe { sc_clear() };
+            native::clear();
             s.publish(&app);
         }
         _ => (),
@@ -759,9 +735,11 @@ fn hide_settings(app: AppHandle) {
 
 fn main() {
     tauri::Builder::default()
+        // WebView2 can issue settings/status IPC while the second window
+        // is still being created, before Tauri calls the app setup hook.
+        .manage(Runtime::default())
         .plugin(
             tauri_plugin_autostart::Builder::new()
-                .macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent)
                 .arg("--login")
                 .build(),
         )
@@ -785,6 +763,7 @@ fn main() {
             hide_settings
         ])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let a = app.handle();
             let prefs: Prefs = fs::read(path(a))
@@ -792,14 +771,8 @@ fn main() {
                 .and_then(|raw| serde_json::from_slice(&raw).ok())
                 .unwrap_or_default();
             let _ = APP.set(a.clone());
-            a.manage(Runtime {
-                prefs: Mutex::new(prefs.clone()),
-                session: Mutex::default(),
-            });
-            unsafe {
-                sc_setup(activate, invalidate);
-                sc_observe(prefs.floating);
-            }
+            *a.state::<Runtime>().prefs.lock().unwrap() = prefs.clone();
+            native::setup(prefs.floating);
             let registered = a
                 .global_shortcut()
                 .register(prefs.shortcut.as_str())
@@ -809,11 +782,16 @@ fn main() {
             let quit = MenuItem::with_id(a, "quit", "Quit Spellcraft", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(a)?;
             let menu = Menu::with_items(a, &[&new, &settings, &sep, &quit])?;
-            TrayIconBuilder::new()
-                .icon_templated(tauri::image::Image::from_bytes(include_bytes!(
-                    "../icons/tray.png"
-                ))?)
-                .tooltip("Spellcraft")
+            let tray = TrayIconBuilder::new();
+            #[cfg(windows)]
+            let tray = tray.icon(tauri::image::Image::from_bytes(include_bytes!(
+                "../icons/32x32.png"
+            ))?);
+            #[cfg(target_os = "macos")]
+            let tray = tray.icon_templated(tauri::image::Image::from_bytes(include_bytes!(
+                "../icons/tray.png"
+            ))?);
+            tray.tooltip("Spellcraft")
                 .menu(&menu)
                 .on_menu_event(|app, e| match e.id().as_ref() {
                     "new" => open(app, false, true),
@@ -839,9 +817,10 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("Cannot start Spellcraft")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Reopen { .. }) {
-                settings_window(app)
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if matches!(_event, tauri::RunEvent::Reopen { .. }) {
+                settings_window(_app)
             }
         })
 }
@@ -905,8 +884,14 @@ mod tests {
         s.view.mode = Mode::Spec;
         s.view.app = "Cursor".into();
         s.view.lost = true;
-        s.view.gaps = vec![Gap { label: "A".into(), options: vec!["b".into()] }];
-        s.view.clarifications = vec![Clarification { label: "A".into(), answer: "b".into() }];
+        s.view.gaps = vec![Gap {
+            label: "A".into(),
+            options: vec!["b".into()],
+        }];
+        s.view.clarifications = vec![Clarification {
+            label: "A".into(),
+            answer: "b".into(),
+        }];
         let id = s.view.id;
         assert!(s.swap_into_input());
         assert_eq!(s.view.id, id + 1);
@@ -914,7 +899,9 @@ mod tests {
         assert!(s.view.manual && !s.view.replace && !s.view.lost);
         assert_eq!(s.view.text, "Write a launch post.");
         assert_eq!((s.view.profile, s.view.mode), (Profile::Coding, Mode::Spec));
-        assert!(s.view.app.is_empty() && s.view.gaps.is_empty() && s.view.clarifications.is_empty());
+        assert!(
+            s.view.app.is_empty() && s.view.gaps.is_empty() && s.view.clarifications.is_empty()
+        );
         assert!(s.input.is_empty() && s.bundle.is_empty());
     }
     #[test]

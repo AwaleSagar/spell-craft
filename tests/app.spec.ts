@@ -1,10 +1,15 @@
 import { test, expect } from "@playwright/test";
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
+    // Keep the default suite on Mac conventions on every Playwright host.
+    const windows = location.search.includes("windows");
+    Object.defineProperty(navigator, "platform", {
+      value: windows ? "Win32" : "MacIntel",
+    });
     const w = window as any;
     const state: any = {
       model: "deepseek/deepseek-v4.1-flash-1214",
-      shortcut: "Command+Shift+E",
+      shortcut: windows ? "Control+Shift+E" : "Command+Shift+E",
       registered: true,
       access: false,
       connected: false,
@@ -705,4 +710,27 @@ test("a replace that did not happen says so and keeps Copy", async ({
   await expect(
     page.getByText("Investigate why login is failing."),
   ).toBeVisible();
+});
+
+test("Windows setup, credential status and popup keyboard controls", async ({
+  page,
+}) => {
+  await page.goto("/?windows");
+  await expect(page.locator("kbd")).toHaveText(["Ctrl", "Shift", "E"]);
+  await expect(page.getByText("Accessibility access")).toHaveCount(0);
+  await page.getByText("Add API Key").click();
+  await expect(
+    page.getByText("Saved in Windows Credential Manager."),
+  ).toBeVisible();
+  await page.getByText("Finish Setup").click();
+  await expect(page.getByText("Floating Enhance button")).toHaveCount(0);
+  await expect(page.getByText(/system tray/)).toBeVisible();
+  await page.goto("/?popup&windows");
+  await page.locator("textarea").fill("write a story");
+  await page.keyboard.press("Control+3");
+  await page.keyboard.press("Control+Enter");
+  expect(await acts(page)).toEqual([
+    { id: 1, action: "mode", value: "spec" },
+    { id: 1, action: "send", value: "write a story" },
+  ]);
 });

@@ -772,3 +772,9 @@ main.popup {
   color: var(--secondary);
   background: var(--hover);
 }
+
+/* WebView2 has no native popover backdrop. */
+.windows main.popup {
+  background: var(--window);
+  border-radius: 0;
+}

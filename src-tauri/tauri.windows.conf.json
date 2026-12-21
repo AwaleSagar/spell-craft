@@ -1,0 +1,39 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Spellcraft Settings",
+        "width": 680,
+        "height": 512,
+        "resizable": false,
+        "center": true,
+        "visible": false
+      },
+      {
+        "label": "popup",
+        "title": "Spellcraft — Enhance",
+        "url": "index.html?popup",
+        "width": 438,
+        "height": 380,
+        "resizable": false,
+        "decorations": false,
+        "transparent": false,
+        "visible": false,
+        "focus": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

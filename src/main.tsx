@@ -29,6 +29,9 @@ import { diffWords } from "./diff";
 import { LINT_TIP, needsTip } from "./lint";
 import "./style.css";
 
+const windows = navigator.platform.startsWith("Win");
+if (windows) document.documentElement.classList.add("windows");
+
 type Profile = "general" | "chat" | "coding" | "image" | "human";
 type Mode = "polish" | "clarify" | "spec" | "shorten";
 type Clarification = { label: string; answer: string };
@@ -163,12 +166,14 @@ function Shortcut({
   configure: Configure;
 }) {
   const [recording, setRecording] = useState(false);
-  const symbols: Record<string, string> = {
-    Command: "⌘",
-    Shift: "⇧",
-    Control: "⌃",
-    Alt: "⌥",
-  };
+  const symbols: Record<string, string> = windows
+    ? { Command: "Win", Control: "Ctrl" }
+    : {
+        Command: "⌘",
+        Shift: "⇧",
+        Control: "⌃",
+        Alt: "⌥",
+      };
   return (
     <button
       className={"shortcut " + (recording ? "active" : "")}
@@ -389,8 +394,8 @@ function Spellbook({
       <div className="heading">
         <h2 id="spellbook-title">Spellbook</h2>
         <p>
-          Stays on this Mac. Sent with a rewrite only for the destination it
-          belongs to.
+          Saved locally. Sent with a rewrite only for the destination it belongs
+          to.
         </p>
       </div>
       <div className="group">
@@ -496,7 +501,7 @@ function Preferences() {
     if (setup === undefined) return;
     try {
       void getCurrentWindow()
-        .setTitle(setup ? "" : "Spellcraft Settings")
+        .setTitle(setup && !windows ? "" : "Spellcraft Settings")
         .catch(() => {});
     } catch {
       // Outside Tauri there is no native window to title.
@@ -509,7 +514,11 @@ function Preferences() {
       title="OpenRouter API key"
       desc={
         s.connected ? (
-          "Saved in your Keychain."
+          windows ? (
+            "Saved in Windows Credential Manager."
+          ) : (
+            "Saved in your Keychain."
+          )
         ) : (
           <>
             Spellcraft uses your own key.{" "}
@@ -530,7 +539,7 @@ function Preferences() {
       </button>
     </Row>
   );
-  const access = (
+  const access = !windows && (
     <Row
       title="Accessibility access"
       desc={
@@ -556,7 +565,7 @@ function Preferences() {
       title="Keyboard shortcut"
       desc={
         s.registered ? (
-          "Select a prompt in any app, then press this shortcut."
+          "Select a prompt in a supported app, then press this shortcut."
         ) : (
           <span className="danger">
             This shortcut is in use. Click it to record another.
@@ -663,25 +672,31 @@ function Preferences() {
             <div className="group">
               {access}
               {shortcut}
-              <Row
-                title="Floating Enhance button"
-                desc={
-                  s.floating && !s.access
-                    ? "Grant Accessibility access to use this."
-                    : "Shows a button next to selected text in supported apps."
-                }
-              >
-                <Toggle
-                  label="Floating Enhance button"
-                  checked={s.floating}
-                  toggle={() => configure("floating", String(!s.floating))}
-                />
-              </Row>
+              {!windows && (
+                <Row
+                  title="Floating Enhance button"
+                  desc={
+                    s.floating && !s.access
+                      ? "Grant Accessibility access to use this."
+                      : "Shows a button next to selected text in supported apps."
+                  }
+                >
+                  <Toggle
+                    label="Floating Enhance button"
+                    checked={s.floating}
+                    toggle={() => configure("floating", String(!s.floating))}
+                  />
+                </Row>
+              )}
             </div>
             <div className="group">
               <Row
                 title="Launch at login"
-                desc="Keeps Spellcraft in the menu bar after you sign in."
+                desc={
+                  windows
+                    ? "Keeps Spellcraft in the system tray after you sign in."
+                    : "Keeps Spellcraft in the menu bar after you sign in."
+                }
               >
                 <Toggle
                   label="Launch at login"
@@ -713,7 +728,7 @@ function Preferences() {
             {setup ? <ShieldCheck size={14} /> : <LockKeyhole size={14} />}
             {setup
               ? "Only the text you choose is sent to OpenRouter."
-              : "Settings are saved on this Mac."}
+              : "Settings are saved on this device."}
           </span>
         )}
         {setup ? (
@@ -827,7 +842,7 @@ function Modes({ mode, choose }: { mode: Mode; choose: (m: Mode) => void }) {
         <button
           key={m}
           aria-pressed={m === mode}
-          title={`${modeNames[m]} (⌘${i + 1})`}
+          title={`${modeNames[m]} (${windows ? "Ctrl+" : "⌘"}${i + 1})`}
           onClick={() => choose(m)}
         >
           {modeNames[m]}
@@ -982,8 +997,7 @@ function Popup() {
       if (e.key === "Escape") void action("dismiss");
       const n = Number(e.key);
       if (
-        e.metaKey &&
-        !e.ctrlKey &&
+        (windows ? e.ctrlKey && !e.metaKey : e.metaKey && !e.ctrlKey) &&
         !e.altKey &&
         !e.shiftKey &&
         n >= 1 &&
@@ -1073,7 +1087,11 @@ function Popup() {
           aria-label="Prompt"
           placeholder="Type or paste a prompt"
           onKeyDown={(e) => {
-            if (e.metaKey && e.key === "Enter" && draft.trim())
+            if (
+              (windows ? e.ctrlKey : e.metaKey) &&
+              e.key === "Enter" &&
+              draft.trim()
+            )
               void action("send", draft);
           }}
         />
@@ -1148,7 +1166,7 @@ function Popup() {
             >
               Enhance
               <span className="hint" aria-hidden>
-                ⌘↩
+                {windows ? "Ctrl+Enter" : "⌘↩"}
               </span>
             </button>
           </>

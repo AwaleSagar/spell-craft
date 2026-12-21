@@ -1,0 +1,540 @@
+//! Windows desktop bridge. Only Win32 edit controls with a readable selection
+//! are write targets. UI Automation selections are input-only.
+use super::{Context, APP, REPLACED, UNCONFIRMED};
+use std::{
+    mem::size_of,
+    ptr::{null, null_mut},
+    sync::Mutex,
+    time::Duration,
+};
+use tauri::{PhysicalPosition, WebviewWindow};
+use windows::Win32::{System::Com::*, UI::Accessibility::*};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Security::Credentials::*,
+        System::{DataExchange::*, Memory::*, Threading::*},
+        UI::{
+            Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+pub fn trusted() -> bool {
+    true
+}
+pub fn setup(_: bool) {}
+
+fn owner() -> HWND {
+    APP.get()
+        .and_then(|a| super::main_window(a).hwnd().ok())
+        .map_or(null_mut(), |h| h.0)
+}
+pub fn keys() {
+    unsafe {
+        ShellExecuteW(
+            owner(),
+            w!("open"),
+            w!("https://openrouter.ai/settings/keys"),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+const TARGET: *const u16 = w!("com.spellcraft.desktop/OpenRouter");
+pub fn read_key() -> Option<String> {
+    unsafe {
+        let mut raw = null_mut();
+        if CredReadW(TARGET, CRED_TYPE_GENERIC, 0, &mut raw) == 0 {
+            return None;
+        }
+        let c = &*raw;
+        let result = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+            None
+        } else {
+            String::from_utf8(
+                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
+                    .to_vec(),
+            )
+            .ok()
+        };
+        CredFree(raw.cast());
+        result
+    }
+}
+
+fn save_key(key: &str) -> bool {
+    let credential = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: TARGET.cast_mut(),
+        UserName: w!("OpenRouter").cast_mut(),
+        CredentialBlob: key.as_ptr().cast_mut(),
+        CredentialBlobSize: key.len() as u32,
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        ..Default::default()
+    };
+    unsafe { CredWriteW(&credential, 0) != 0 }
+}
+
+// Only the native password dialog and Rust see the key.
+pub fn manage_key(remove: bool) -> i32 {
+    let hwnd = owner();
+    unsafe {
+        if remove {
+            if MessageBoxW(
+                hwnd,
+                w!("Remove the OpenRouter API key from this PC?"),
+                w!("Spellcraft"),
+                MB_OKCANCEL | MB_DEFBUTTON2,
+            ) != IDOK
+            {
+                return 0;
+            }
+            return if CredDeleteW(TARGET, CRED_TYPE_GENERIC, 0) != 0
+                || GetLastError() == ERROR_NOT_FOUND
+            {
+                2
+            } else {
+                -1
+            };
+        }
+        let info = CREDUI_INFOW {
+            cbSize: size_of::<CREDUI_INFOW>() as u32, hwndParent: hwnd,
+            pszCaptionText: w!("Connect Spellcraft to OpenRouter"),
+            pszMessageText: w!("Paste your OpenRouter API key in the password field. Spellcraft saves it in Windows Credential Manager."),
+            ..Default::default()
+        };
+        let mut user = [0u16; 514];
+        for (slot, c) in user.iter_mut().zip("OpenRouter".encode_utf16()) {
+            *slot = c;
+        }
+        let mut password = [0u16; 256];
+        let result = CredUIPromptForCredentialsW(
+            &info,
+            TARGET,
+            null(),
+            0,
+            user.as_mut_ptr(),
+            user.len() as u32,
+            password.as_mut_ptr(),
+            password.len() as u32,
+            null_mut(),
+            CREDUI_FLAGS_GENERIC_CREDENTIALS
+                | CREDUI_FLAGS_ALWAYS_SHOW_UI
+                | CREDUI_FLAGS_DO_NOT_PERSIST
+                | CREDUI_FLAGS_KEEP_USERNAME,
+        );
+        if result == ERROR_CANCELLED {
+            return 0;
+        }
+        if result != ERROR_SUCCESS {
+            return -1;
+        }
+        let key = String::from_utf16_lossy(
+            &password[..password
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(password.len())],
+        );
+        let key = key.trim();
+        if !key.starts_with("sk-or-") || key.len() < 15 || key.contains(char::is_whitespace) {
+            return -2;
+        }
+        if save_key(key) {
+            1
+        } else {
+            -1
+        }
+    }
+}
+
+pub fn copy(text: &str) -> bool {
+    if text.contains('\0') {
+        return false;
+    }
+    let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let Some(hwnd) = APP.get().and_then(|a| super::panel(a).hwnd().ok()) else {
+        return false;
+    };
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        if mem.is_null() {
+            return false;
+        }
+        let dst = GlobalLock(mem);
+        if dst.is_null() {
+            GlobalFree(mem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), dst.cast(), data.len());
+        GlobalUnlock(mem);
+        let mut ok = false;
+        if OpenClipboard(hwnd.0) != 0 {
+            const CF_UNICODETEXT: u32 = 13;
+            ok = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+            CloseClipboard();
+        }
+        // Only a successful SetClipboardData transfers ownership.
+        if !ok {
+            GlobalFree(mem);
+        }
+        ok
+    }
+}
+
+pub fn position(w: &WebviewWindow) {
+    let Ok(p) = w.cursor_position() else {
+        return;
+    };
+    let Ok(Some(m)) = w.monitor_from_point(p.x, p.y) else {
+        return;
+    };
+    let area = m.work_area();
+    let Ok(size) = w.outer_size() else {
+        return;
+    };
+    let bound = |v: f64, start: i32, extent: u32, popup: u32| {
+        (v as i32 + 12).clamp(start, start + extent.saturating_sub(popup) as i32)
+    };
+    let _ = w.set_position(PhysicalPosition::new(
+        bound(p.x, area.position.x, area.size.width, size.width),
+        bound(p.y, area.position.y, area.size.height, size.height),
+    ));
+}
+
+fn pid(hwnd: HWND) -> u32 {
+    let mut id = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut id);
+    }
+    id
+}
+pub fn active() -> bool {
+    pid(unsafe { GetForegroundWindow() }) == std::process::id()
+}
+
+fn context(id: u32) -> Option<Context> {
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return None;
+        }
+    }
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let exe = path.rsplit('\\').next()?;
+    Some(Context {
+        bundle: exe.to_ascii_lowercase(),
+        app: exe.trim_end_matches(".exe").into(),
+        host: String::new(),
+    })
+}
+
+#[derive(PartialEq, Clone)]
+struct Edit {
+    root: usize,
+    field: usize,
+    process: u32,
+    text: Vec<u16>,
+    start: usize,
+    end: usize,
+    writable: bool,
+}
+static TARGET_EDIT: Mutex<Option<Edit>> = Mutex::new(None);
+
+fn message(hwnd: HWND, msg: u32, w: usize, l: isize) -> Option<usize> {
+    let mut result = 0;
+    unsafe {
+        (SendMessageTimeoutW(
+            hwnd,
+            msg,
+            w,
+            l,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            300,
+            &mut result,
+        ) != 0)
+            .then_some(result)
+    }
+}
+
+fn focus(root: HWND) -> Option<HWND> {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let tid = GetWindowThreadProcessId(root, null_mut());
+        if tid == 0
+            || GetGUIThreadInfo(tid, &mut info) == 0
+            || info.hwndFocus.is_null()
+            || GetAncestor(info.hwndFocus, GA_ROOT) != root
+        {
+            return None;
+        }
+    }
+    Some(info.hwndFocus)
+}
+
+fn class_name(field: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(field, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
+}
+fn is_edit(field: HWND) -> bool {
+    let name = class_name(field);
+    matches!(
+        name.as_str(),
+        "edit" | "richedit50w" | "richedit20w" | "richeditd2dpt"
+    ) || name.starts_with("windowsforms10.edit.")
+}
+
+fn snapshot(root: HWND, field: HWND) -> Option<Edit> {
+    let style = unsafe { GetWindowLongW(field, GWL_STYLE) };
+    if !is_edit(field) || style & ES_PASSWORD != 0 || message(field, EM_GETPASSWORDCHAR, 0, 0)? != 0
+    {
+        return None;
+    }
+    let process = pid(root);
+    if process == 0 || pid(field) != process {
+        return None;
+    }
+    let len = message(field, WM_GETTEXTLENGTH, 0, 0)?;
+    if len == 0 || len > 65534 {
+        return None;
+    }
+    let mut text = vec![0u16; len + 1];
+    if message(field, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize)? != len {
+        return None;
+    }
+    text.truncate(len);
+    // Rich Edit can report selection offsets using single CR separators
+    // while WM_GETTEXT expands them to CRLF. Never splice ambiguous offsets.
+    if class_name(field).starts_with("richedit") && text.contains(&10) {
+        return None;
+    }
+    let range = message(field, EM_GETSEL, 0, 0)?;
+    let (start, end) = (range & 0xffff, range >> 16);
+    if start > end || end > len {
+        return None;
+    }
+    Some(Edit {
+        root: root as usize,
+        field: field as usize,
+        process,
+        text,
+        start,
+        end,
+        writable: style & (ES_READONLY | WS_DISABLED as i32) == 0,
+    })
+}
+
+// Use a separate COM apartment for other providers. Never infer a whole
+// document from an empty selection, especially in a browser or terminal.
+fn selection(process: u32) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return;
+        }
+        let text = (|| {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let field = automation.GetFocusedElement().ok()?;
+            if field.CurrentProcessId().ok()? as u32 != process
+                || field.CurrentIsPassword().ok()?.as_bool()
+            {
+                return None;
+            }
+            let pattern: IUIAutomationTextPattern =
+                field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let ranges = pattern.GetSelection().ok()?;
+            if ranges.Length().ok()? != 1 {
+                return None;
+            }
+            let text = ranges.GetElement(0).ok()?.GetText(20001).ok()?;
+            (text.len() <= 20000).then(|| text.to_string())
+        })();
+        CoUninitialize();
+        let _ = tx.send(text);
+    });
+    rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+}
+
+pub fn clear() {
+    *TARGET_EDIT.lock().unwrap() = None;
+}
+pub fn capture(_: bool) -> Option<(String, Context, bool)> {
+    clear();
+    let root = unsafe { GetForegroundWindow() };
+    let process = pid(root);
+    if process == 0 || process == std::process::id() {
+        return None;
+    }
+    let ctx = context(process)?;
+    let field = focus(root)?;
+    let (text, edit) = if let Some(e) = snapshot(root, field) {
+        let part = if e.start == e.end {
+            if !e.writable || e.text.len() > 20000 {
+                return None;
+            }
+            &e.text[..]
+        } else {
+            &e.text[e.start..e.end]
+        };
+        let text = String::from_utf16(part).ok()?;
+        (text, e.writable.then_some(e))
+    } else {
+        if is_edit(field)
+            && (unsafe { GetWindowLongW(field, GWL_STYLE) } & ES_PASSWORD != 0
+                || message(field, EM_GETPASSWORDCHAR, 0, 0)? != 0)
+        {
+            return None;
+        }
+        (selection(process)?, None)
+    };
+    if unsafe { GetForegroundWindow() } != root || focus(root)? != field || text.contains('\0') {
+        return None;
+    }
+    let writable = edit.is_some();
+    *TARGET_EDIT.lock().unwrap() = edit;
+    Some((text, ctx, writable))
+}
+
+fn unchanged(e: &Edit) -> bool {
+    let root = e.root as HWND;
+    let foreground = unsafe { GetForegroundWindow() };
+    let field = e.field as HWND;
+    // Windows can clear hwndFocus on deactivation. While our popup is in
+    // front, check the original child directly. Require focus again if the
+    // user activates the editor, and reject any unrelated foreground app.
+    let target = if foreground == root {
+        focus(root) == Some(field)
+    } else {
+        active()
+            && unsafe { GetAncestor(field, GA_ROOT) == root }
+            && focus(root).is_none_or(|focused| focused == field)
+    };
+    target && snapshot(root, field).as_ref() == Some(e)
+}
+pub fn valid() -> bool {
+    TARGET_EDIT.lock().unwrap().as_ref().is_none_or(unchanged)
+}
+
+pub fn replace(text: &str) -> i32 {
+    let Some(e) = TARGET_EDIT.lock().unwrap().take() else {
+        return 0;
+    };
+    if text.contains('\0') || !unchanged(&e) {
+        return 0;
+    }
+    let field = e.field as HWND;
+    let (start, end) = if e.start == e.end {
+        (0, e.text.len())
+    } else {
+        (e.start, e.end)
+    };
+    let mut replacement: Vec<_> = text
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .collect();
+    let mut expected = e.text.clone();
+    expected.splice(start..end, replacement.iter().copied());
+    if expected.len() > 65534 {
+        return 0;
+    }
+    if e.start == e.end {
+        if message(field, EM_SETSEL, 0, end as isize).is_none() {
+            return 0;
+        }
+        let selected = Edit {
+            start,
+            end,
+            ..e.clone()
+        };
+        if !unchanged(&selected) {
+            return 0;
+        }
+    }
+    replacement.push(0);
+    if message(field, EM_REPLACESEL, 1, replacement.as_ptr() as isize).is_none() {
+        return UNCONFIRMED;
+    }
+    if snapshot(e.root as HWND, field).is_some_and(|s| s.text == expected) {
+        unsafe {
+            SetForegroundWindow(e.root as HWND);
+        }
+        REPLACED
+    } else {
+        UNCONFIRMED
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Hidden native controls exercise actual Windows message handling without
+    // requiring a global shortcut, a clipboard change, or an OpenRouter key.
+    fn edit(style: i32, check: impl FnOnce(HWND)) {
+        unsafe {
+            let field = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!("one ✨ two"),
+                style as u32,
+                0,
+                0,
+                200,
+                40,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!field.is_null());
+            check(field);
+            DestroyWindow(field);
+        }
+    }
+
+    #[test]
+    fn edit_snapshot_tracks_range_and_text() {
+        edit(0, |field| {
+            message(field, EM_SETSEL, 4, 5).unwrap();
+            let original = snapshot(field, field).unwrap();
+            assert!(original.writable);
+            assert_eq!(
+                String::from_utf16(&original.text[original.start..original.end]).unwrap(),
+                "✨"
+            );
+            message(field, EM_SETSEL, 0, 3).unwrap();
+            assert!(snapshot(field, field).as_ref() != Some(&original));
+            message(field, EM_REPLACESEL, 1, w!("first") as isize).unwrap();
+            let changed = snapshot(field, field).unwrap();
+            assert_eq!(String::from_utf16(&changed.text).unwrap(), "first ✨ two");
+        });
+    }
+
+    #[test]
+    fn excludes_passwords_and_prevents_read_only_writes() {
+        edit(ES_PASSWORD, |field| {
+            assert!(snapshot(field, field).is_none())
+        });
+        edit(ES_READONLY, |field| {
+            assert!(!snapshot(field, field).unwrap().writable)
+        });
+    }
+}

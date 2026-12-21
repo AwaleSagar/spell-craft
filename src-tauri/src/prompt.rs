@@ -315,6 +315,16 @@ pub fn profile_for(bundle: &str, host: &str) -> Profile {
         return *p;
     }
     const APPS: &[(&str, Profile)] = &[
+        ("chatgpt.exe", Profile::Chat),
+        ("claude.exe", Profile::Chat),
+        ("code.exe", Profile::Coding),
+        ("cursor.exe", Profile::Coding),
+        ("windsurf.exe", Profile::Coding),
+        ("devenv.exe", Profile::Coding),
+        ("slack.exe", Profile::Human),
+        ("ms-teams.exe", Profile::Human),
+        ("outlook.exe", Profile::Human),
+        ("discord.exe", Profile::Human),
         ("com.openai.chat", Profile::Chat),
         ("com.anthropic.claudefordesktop", Profile::Chat),
         ("com.todesktop.230313mzl4w4u92", Profile::Coding), // Cursor

@@ -1,10 +1,14 @@
-# Spellcraft for macOS
+# Spellcraft for macOS and Windows
 
-Spellcraft rewrites a selected prompt in the app where you wrote it. Press **⌘⇧E** to get one streamed rewrite. If nothing is selected but the cursor is in a text box, Spellcraft rewrites everything in that box (up to 20,000 characters; never terminal scrollback). Choose **Replace** to update the original selection, **Copy** to put it on the clipboard, or **Retry** to rewrite the original again. Escape closes the popup and cancels an active request.
+Spellcraft rewrites a selected prompt in the app where you wrote it. Press **⌘⇧E** on Mac or **Ctrl+Shift+E** on Windows to get one streamed rewrite. If nothing is selected but the cursor is in a supported text box, Spellcraft rewrites everything in that box (up to 20,000 characters; never terminal scrollback). Choose **Replace** to update the original selection, **Copy** to put it on the clipboard, or **Retry** to rewrite the original again. Escape closes the popup and cancels an active request.
 
 ![First launch of Spellcraft](docs/welcome.png)
 
-## Set up the app
+## Set up on Windows
+
+Run the x64 setup executable, open Spellcraft from Start, and enter your OpenRouter key in the Windows password field. Windows Credential Manager stores it for your account. Use the system tray for settings and manual input. Direct Replace works in supported native edit controls. Other apps may offer selection capture and Copy only. See [Windows setup, signing, build and verification](docs/windows.md).
+
+## Set up on macOS
 
 1. Open the Apple silicon disk image and drag Spellcraft to Applications. This local development build is ad hoc signed. It has not been notarized for public distribution.
 2. Open Spellcraft and choose **Add API key**. Paste a personal [OpenRouter key](https://openrouter.ai/settings/keys) in the secure macOS dialog. Requests use that account’s credits.
@@ -14,21 +18,23 @@ Spellcraft rewrites a selected prompt in the app where you wrote it. Press **⌘
 
 ## Shape the rewrite
 
-- **Destination.** Spellcraft guesses where the text is going from the app you're in (and, in a browser, the site): a chat assistant, a coding agent, an image generator, a person, or general. Each destination gets slightly different rewrite rules. For example, a message to a person is polished rather than turned into a prompt. Click the destination in the popup to change it. Spellcraft remembers your choice for that app, and **Settings › App destinations** lists and forgets these choices.
-- **Mode.** **Polish** only fixes wording, **Clarify** (the default) makes the request clear and checkable, **Spec** turns it into a short brief (goal, context, constraints, done when, out of scope), and **Shorten** tightens it. Press **⌘1**–**⌘4** in the popup. Spellcraft remembers the mode per destination.
+- **Destination.** Spellcraft guesses where the text is going from the app you're in (and on macOS, the browser site): a chat assistant, a coding agent, an image generator, a person, or general. Each destination gets slightly different rewrite rules. For example, a message to a person is polished rather than turned into a prompt. Click the destination in the popup to change it. Spellcraft remembers your choice for that app, and **Settings › App destinations** lists and forgets these choices.
+- **Mode.** **Polish** only fixes wording, **Clarify** (the default) makes the request clear and checkable, **Spec** turns it into a short brief (goal, context, constraints, done when, out of scope), and **Shorten** tightens it. Press **⌘1**–**⌘4** on Mac or **Ctrl+1**–**Ctrl+4** on Windows in the popup. Spellcraft remembers the mode per destination.
 - **Clarifying questions.** When missing details would change the result, chips under the rewrite suggest answers (for example *Audience: customers*). Click one, or choose **Other…**, to rewrite again with that detail. Turn this off in Settings.
 - **Spellbook.** Optional notes about you, globally and per destination (up to 600 characters each), used only where they clearly apply.
-- **Show changes.** Highlights what the rewrite added or removed, computed on this Mac.
+- **Show changes.** Highlights what the rewrite added or removed, computed locally.
 
-## What leaves the Mac
+## What leaves the device
 
-Spellcraft sends the selected text (or the focused text box's contents when nothing is selected), or a submitted manual entry, and its rewrite instructions to OpenRouter for the chosen model. The instructions include the chosen destination's rules, any clarifying answers you clicked, and your Spellbook notes for that destination. They never include the app's name, its bundle identifier or the page address, which Spellcraft uses only on this Mac to pick the destination. Selecting text alone does not start a request. A retry makes another request. The eye beside **Remaining credits** in Settings turns showing your balance on or off, and Spellcraft remembers the choice. While it is on, opening Settings asks OpenRouter for your current balance. It is off by default, and while it is off the balance is never requested or shown. Settings stay on this Mac and the key is stored in macOS Keychain. The app has no prompt history, analytics service, or Supabase dependency.
+Spellcraft sends the selected text (or the focused text box's contents when nothing is selected), or a submitted manual entry, and its rewrite instructions to OpenRouter for the chosen model. The instructions include the chosen destination's rules, any clarifying answers you clicked, and your Spellbook notes for that destination. They never include the app's name, its bundle identifier or the page address, which Spellcraft uses only on the device to pick the destination. Selecting text alone does not start a request. A retry makes another request. The eye beside **Remaining credits** in Settings turns showing your balance on or off, and Spellcraft remembers the choice. While it is on, opening Settings asks OpenRouter for your current balance. It is off by default, and while it is off the balance is never requested or shown. Settings stay local. Keys are stored in macOS Keychain or Windows Credential Manager. The app has no prompt history, analytics service, or Supabase dependency.
 
-The optional floating button uses selection metadata. Some apps omit selection notifications or coordinates. The shortcut may still work there. If neither a selection nor the focused text box can be read, the popup opens with an empty text box. To see why, run `log stream --predicate 'subsystem == "com.spellcraft.desktop"'` while pressing the shortcut. Spellcraft logs only the reason and the text length, never the text. Type or paste a prompt, then click **Enhance** or press **⌘Return**.
+On macOS, the optional floating button uses selection metadata. Some apps omit selection notifications or coordinates. The shortcut may still work there. If neither a selection nor the focused text box can be read, the popup opens with an empty text box. To see why, run `log stream --predicate 'subsystem == "com.spellcraft.desktop"'` while pressing the shortcut. Spellcraft logs only the reason and the text length, never the text. Type or paste a prompt, then click **Enhance** or press **⌘Return**.
 
-Direct replacement requires a matching app, window, field, range, text, and writable Accessibility selection. If an editor accepts the edit of the selection but does not apply it, as rich editors in web views do, Spellcraft writes the field's whole text with only the selection replaced, and only while the field still holds the captured text. It then reads the field back and says so if the rewrite is not there. The app does not simulate typing or paste commands. For unverified targets, recognized terminal panes, a selection that changed, and **New prompt** entries, **Replace** never writes to another app: it puts the rewrite into the popup's own text box in place of your prompt, so you can edit it or enhance it again. Only an explicit Copy changes the clipboard. See [compatibility and test coverage](docs/verification.md).
+On macOS, direct replacement requires a matching app, window, field, range, text, and writable Accessibility selection. If an editor accepts the edit of the selection but does not apply it, as rich editors in web views do, Spellcraft writes the field's whole text with only the selection replaced, and only while the field still holds the captured text. It then reads the field back and says so if the rewrite is not there. The app does not simulate typing or paste commands. For unverified targets, recognized terminal panes, a selection that changed, and **New prompt** entries, **Replace** never writes to another app: it puts the rewrite into the popup's own text box in place of your prompt, so you can edit it or enhance it again. Only an explicit Copy changes the clipboard. See [compatibility and test coverage](docs/verification.md).
 
-## Develop
+## Develop on macOS
+
+To build for Windows from this Mac, use [the Windows instructions](docs/windows.md) and `npm run package:windows`.
 
 Use macOS with Xcode, the Rust toolchain, Node.js 24 and npm. Quit the installed copy first so it releases its shortcut. The development build uses the same Keychain service and preferences.
 
