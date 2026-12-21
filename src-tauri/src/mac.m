@@ -126,6 +126,10 @@ static id selection(pid_t pid, Selection *out, BOOL bounds, BOOL allowCaret, flo
         return nil;
     return readField(ref, pid, out, bounds, allowCaret, timeout, why);
 }
+static BOOL boolAttr(AXUIElementRef el, NSString *name) {
+    id val = attr(el, name);
+    return [val isKindOfClass:NSNumber.class] && [val boolValue];
+}
 // The selection of one known text control, read from the control itself. Works while its app
 // is in the background, when Chromium and Electron apps report no focused element at all.
 static id readField(id ref, pid_t pid, Selection *out, BOOL bounds, BOOL allowCaret, float timeout,
@@ -136,7 +140,7 @@ static id readField(id ref, pid_t pid, Selection *out, BOOL bounds, BOOL allowCa
     *why = "secure or unknown field";
     if (!role || [role isEqual:@"AXSecureTextField"] ||
         [attr(field, @"AXSubrole") isEqual:@"AXSecureTextField"] ||
-        [attr(field, @"AXProtectedContent") boolValue])
+        boolAttr(field, @"AXProtectedContent"))
         return nil;
     NSArray *ranges = attr(field, @"AXSelectedTextRanges");
     *why = "multiple selections";
@@ -383,7 +387,7 @@ bool sc_valid(bool editing) {
 static BOOL frontmost(pid_t pid) {
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 0.3);
-    BOOL yes = [attr(app, @"AXFrontmost") boolValue];
+    BOOL yes = boolAttr(app, @"AXFrontmost");
     CFRelease(app);
     return yes;
 }

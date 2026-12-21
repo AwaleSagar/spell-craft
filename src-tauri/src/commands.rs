@@ -96,8 +96,15 @@ impl PreferenceChange {
 }
 
 #[tauri::command]
-pub fn settings(app: AppHandle, state: State<AppState>) -> Settings {
-    current(&app, &state)
+pub fn settings(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<Settings, String> {
+    if window.label() != MAIN {
+        return Err("Open Settings to see your settings.".into());
+    }
+    Ok(current(&app, &state))
 }
 
 #[tauri::command]
@@ -232,8 +239,11 @@ pub async fn credits(window: WebviewWindow, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
-pub fn status(state: State<AppState>) -> View {
-    state.rewrites.view()
+pub fn status(window: WebviewWindow, state: State<AppState>) -> Result<View, String> {
+    if window.label() != POPUP {
+        return Err("Only the popup can do that.".into());
+    }
+    Ok(state.rewrites.view())
 }
 
 #[tauri::command]
@@ -258,13 +268,21 @@ pub fn act(
 }
 
 #[tauri::command]
-pub fn manual(app: AppHandle) {
-    ui::open_popup(&app, Trigger::Manual)
+pub fn manual(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    if window.label() != MAIN {
+        return Err("Open Settings to start a manual prompt.".into());
+    }
+    ui::open_popup(&app, Trigger::Manual);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn hide_settings(app: AppHandle) {
-    ui::hide_settings(&app)
+pub fn hide_settings(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    if window.label() != MAIN {
+        return Err("Only Settings can close itself.".into());
+    }
+    ui::hide_settings(&app);
+    Ok(())
 }
 
 /// The user's accent shades, on platforms that have them; null elsewhere.

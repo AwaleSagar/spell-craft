@@ -19,6 +19,7 @@ const CONNECT: Duration = Duration::from_secs(10);
 /// A hard ceiling so a request can never hang forever.
 const REWRITE_LIMIT: Duration = Duration::from_secs(300);
 const CREDITS_LIMIT: Duration = Duration::from_secs(15);
+const MAX_CREDITS_BODY: usize = 64 * 1024;
 
 fn failure(status: u16) -> &'static str {
     match status {
@@ -80,7 +81,7 @@ impl OpenRouter {
                 match response.status().as_u16() {
                     401 => Err(failure(401)),
                     s if !(200..300).contains(&s) => Ok(None),
-                    _ => Ok(response.json::<Value>().await.ok()),
+                    _ => Ok(read_json_bounded(response, MAX_CREDITS_BODY).await),
                 }
             }
         };
@@ -182,6 +183,27 @@ pub enum CreditScope {
 pub struct Credits {
     pub remaining: f64,
     pub scope: CreditScope,
+}
+
+fn append_bounded(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+    if buf.len().saturating_add(chunk.len()) > max_bytes {
+        return false;
+    }
+    buf.extend_from_slice(chunk);
+    true
+}
+
+async fn read_json_bounded(mut response: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    if response.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if !append_bounded(&mut body, &chunk, max_bytes) {
+            return None;
+        }
+    }
+    serde_json::from_slice(&body).ok()
 }
 
 // GET /credits answers only admin or management keys; GET /key answers any key.
@@ -288,5 +310,17 @@ mod tests {
         s.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"\\n<<<GAPS>>>\\nAudience | users\"},\"finish_reason\":\"stop\"}]}\n")
             .unwrap();
         assert_eq!(complete(s, false), Err(NO_TEXT));
+    }
+
+    #[test]
+    fn credits_body_buffer_enforces_limit() {
+        let mut buf = Vec::new();
+        assert!(append_bounded(&mut buf, &[b'a'; 1024], MAX_CREDITS_BODY));
+        assert!(!append_bounded(
+            &mut buf,
+            &vec![b'b'; MAX_CREDITS_BODY],
+            MAX_CREDITS_BODY
+        ));
+        assert_eq!(buf.len(), 1024);
     }
 }

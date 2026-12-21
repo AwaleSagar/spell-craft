@@ -49,17 +49,32 @@ impl Stream {
     /// Feeds raw bytes. A chunk may split a UTF-8 character or hold several
     /// events. Returns true once `[DONE]` arrives.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<bool, StreamError> {
-        self.pending.extend_from_slice(chunk);
-        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
-            if self.line(&line)? {
-                return Ok(true);
-            }
-        }
-        if self.pending.len() > MAX_PENDING || self.text.len() > MAX_TEXT {
+        if self.pending.len().saturating_add(chunk.len()) > MAX_PENDING {
             return Err(StreamError::TooLong);
         }
-        Ok(false)
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(chunk);
+        let mut start = 0;
+        let mut result = Ok(false);
+        while let Some(rel) = buf[start..].iter().position(|b| *b == b'\n') {
+            let end = start + rel + 1;
+            match self.line(&buf[start..end]) {
+                Ok(true) => {
+                    start = end;
+                    result = Ok(true);
+                    break;
+                }
+                Ok(false) => start = end,
+                Err(e) => {
+                    start = end;
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        buf.drain(..start);
+        self.pending = buf;
+        result
     }
 
     fn line(&mut self, line: &[u8]) -> Result<bool, StreamError> {
@@ -86,6 +101,9 @@ impl Stream {
             }
         }
         if let Some(text) = choice["delta"]["content"].as_str() {
+            if self.text.len().saturating_add(text.len()) > MAX_TEXT {
+                return Err(StreamError::TooLong);
+            }
             self.text.push_str(text);
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
@@ -197,5 +215,29 @@ mod tests {
             s.feed(&vec![b'x'; MAX_PENDING + 1]),
             Err(StreamError::TooLong)
         );
+
+        // Oversized text followed by [DONE] in the same chunk must still be rejected.
+        let huge = "a".repeat(MAX_TEXT + 1);
+        let with_done = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{huge}\"}}}}]}}\ndata: [DONE]\n"
+        );
+        let mut s = Stream::default();
+        assert_eq!(s.feed(with_done.as_bytes()), Err(StreamError::TooLong));
+
+        // Oversized text in an unterminated final line must be rejected in finish().
+        let unterminated = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{huge}\"}},\"finish_reason\":\"stop\"}}]}}"
+        );
+        let mut s = Stream::default();
+        assert_eq!(s.feed(unterminated.as_bytes()), Ok(false));
+        assert_eq!(s.finish(false), Err(StreamError::TooLong));
+    }
+
+    #[test]
+    fn newline_dense_chunk_is_linear() {
+        let mut s = Stream::default();
+        let newlines = vec![b'\n'; 64 * 1024];
+        assert_eq!(s.feed(&newlines), Ok(false));
+        assert!(s.pending.is_empty());
     }
 }
