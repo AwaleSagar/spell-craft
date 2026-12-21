@@ -13,6 +13,9 @@ static id attr(AXUIElementRef el, NSString *key) {
     return CFBridgingRelease(val);
 }
 
+// sc_replace results; keep in step with REPLACED/UNCONFIRMED in main.rs.
+enum { SC_NOT_REPLACED = 0, SC_REPLACED = 1, SC_UNCONFIRMED = 2 };
+
 typedef struct {
     pid_t pid;
     CFRange range;
@@ -20,6 +23,8 @@ typedef struct {
 } Selection;
 static id originalField, originalWindow, hoverField;
 static NSString *originalText;
+// Where the captured text lives: app bundle id, page host (never the full URL), app name.
+static NSString *contextBundle, *contextHost, *contextApp;
 static Selection original, hover;
 // YES when nothing was selected and the rewrite covers the whole focused text box.
 static BOOL originalWhole;
@@ -101,18 +106,30 @@ static BOOL enableAccessibility(pid_t pid) {
 
 // Inspect metadata only until a user explicitly requests a rewrite. With allowCaret, a text
 // control holding only a caret is returned with range.length == 0.
+static id readField(id ref, pid_t pid, Selection *out, BOOL bounds, BOOL allowCaret, float timeout,
+                    const char **why);
+static id focusedElement(pid_t pid, float timeout) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, timeout);
+    id ref = attr(app, @"AXFocusedUIElement");
+    CFRelease(app);
+    return ref;
+}
 static id selection(pid_t pid, Selection *out, BOOL bounds, BOOL allowCaret, float timeout,
                     const char **why) {
     *why = "untrusted or own process";
     if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted())
         return nil;
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
-    AXUIElementSetMessagingTimeout(app, timeout);
-    id ref = attr(app, @"AXFocusedUIElement");
-    CFRelease(app);
+    id ref = focusedElement(pid, timeout);
     *why = "no focused element";
     if (!ref)
         return nil;
+    return readField(ref, pid, out, bounds, allowCaret, timeout, why);
+}
+// The selection of one known text control, read from the control itself. Works while its app
+// is in the background, when Chromium and Electron apps report no focused element at all.
+static id readField(id ref, pid_t pid, Selection *out, BOOL bounds, BOOL allowCaret, float timeout,
+                    const char **why) {
     AXUIElementRef field = (__bridge AXUIElementRef)ref;
     AXUIElementSetMessagingTimeout(field, timeout);
     NSString *role = attr(field, @"AXRole");
@@ -172,6 +189,9 @@ void sc_clear(void) {
     originalText = nil;
     originalWindow = nil;
     originalWhole = NO;
+    contextBundle = nil;
+    contextHost = nil;
+    contextApp = nil;
     hideBadge();
 }
 
@@ -209,6 +229,42 @@ static BOOL writable(id ref, pid_t pid) {
 }
 
 static const NSUInteger maxWholeField = 20000;
+
+// Only the lowercase host of a web URL. Other schemes (file, vscode-file, about) give nil.
+static NSString *hostOf(id value) {
+    NSURL *url = [value isKindOfClass:NSURL.class]      ? value
+                 : [value isKindOfClass:NSString.class] ? [NSURL URLWithString:value]
+                                                        : nil;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqual:@"http"] && ![scheme isEqual:@"https"])
+        return nil;
+    NSString *host = url.host.lowercaseString;
+    return host.length ? host : nil;
+}
+
+// Host of the page that contains the field: the nearest AXWebArea ancestor's AXURL, else the
+// window's AXDocument. Reads URL metadata only, within a short time budget, and keeps only the host.
+static NSString *pageHost(id ref, id window) {
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.3;
+    // Start above the field: a text control is never a web area, and the field keeps its own
+    // messaging timeout for the later replacement.
+    id node = attr((__bridge AXUIElementRef)ref, @"AXParent");
+    for (int i = 0; node && i < 60 && CFAbsoluteTimeGetCurrent() < deadline; i++) {
+        AXUIElementRef el = (__bridge AXUIElementRef)node;
+        AXUIElementSetMessagingTimeout(el, 0.1);
+        if ([attr(el, @"AXRole") isEqual:@"AXWebArea"]) {
+            NSString *host = hostOf(attr(el, @"AXURL"));
+            if (host)
+                return host;
+            break;
+        }
+        node = attr(el, @"AXParent");
+    }
+    if (!window)
+        return nil;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)window, 0.1);
+    return hostOf(attr((__bridge AXUIElementRef)window, @"AXDocument"));
+}
 
 // Captures the selected text, or the whole focused text box when only a caret is in it.
 char *sc_capture(bool fromButton) {
@@ -248,9 +304,23 @@ char *sc_capture(bool fromButton) {
     original = sel;
     originalWhole = whole;
     originalText = [s copy];
+    NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    contextBundle = running.bundleIdentifier ?: @"";
+    contextApp = running.localizedName ?: @"";
+    contextHost = pageHost(ref, originalWindow) ?: @"";
     os_log(logger(), "captured %{public}s (%lu UTF-16 units)", whole ? "whole field" : "selection",
            (unsigned long)s.length);
     return strdup(s.UTF8String);
+}
+
+// "bundle_id\nhost\napp name" for the current capture, or NULL when nothing is captured.
+char *sc_context(void) {
+    if (!originalField)
+        return NULL;
+    NSArray *words = [contextApp ?: @"" componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    NSString *s = [NSString stringWithFormat:@"%@\n%@\n%@", contextBundle ?: @"", contextHost ?: @"",
+                                             [words componentsJoinedByString:@" "]];
+    return s.UTF8String ? strdup(s.UTF8String) : NULL;
 }
 
 static bool invalid(const char *why) {
@@ -258,21 +328,45 @@ static bool invalid(const char *why) {
     return false;
 }
 
+// The text control captured at the start, read again. While the target app is in front, its
+// focused element must still be that control. While Spellcraft's popup (or a system prompt) is
+// in front, the target app is in the background, and Chromium and Electron apps (Claude, Chrome,
+// Slack, VS Code) then report no focused element at all: read the control itself instead.
+static id targetSelection(Selection *sel, BOOL targetFront, const char **why) {
+    if (targetFront) {
+        id ref = selection(original.pid, sel, NO, originalWhole, 0.4, why);
+        if (ref && ![ref isEqual:originalField]) {
+            *why = "focused field changed";
+            return nil;
+        }
+        return ref;
+    }
+    // Native apps keep reporting their focused control in the background; it must be ours.
+    id focused = focusedElement(original.pid, 0.4);
+    if (focused && ![focused isEqual:originalField] &&
+        textRole(attr((__bridge AXUIElementRef)focused, @"AXRole"))) {
+        *why = "focused field changed";
+        return nil;
+    }
+    return readField(originalField, original.pid, sel, NO, originalWhole, 0.4, why);
+}
+
 bool sc_valid(bool editing) {
     if (!originalField)
         return false;
     if (editing && !originalWindow)
         return invalid("no window");
+    if (!AXIsProcessTrusted())
+        return invalid("untrusted");
     pid_t active = front();
-    if (active != original.pid && active != getpid() && !systemPrompt(active))
+    BOOL targetFront = active == original.pid;
+    if (!targetFront && active != getpid() && !systemPrompt(active))
         return invalid("another app is active");
     Selection sel = {0};
     const char *why = NULL;
-    id ref = selection(original.pid, &sel, NO, originalWhole, 0.4, &why);
+    id ref = targetSelection(&sel, targetFront, &why);
     if (!ref)
         return invalid(why);
-    if (![ref isEqual:originalField])
-        return invalid("focused field changed");
     if (!originalWhole && !equalSelection(original, sel))
         return invalid("selection range changed");
     AXUIElementRef field = (__bridge AXUIElementRef)ref;
@@ -285,30 +379,171 @@ bool sc_valid(bool editing) {
     return true;
 }
 
-bool sc_replace(const char *s) {
-    if (!sc_valid(true))
-        return false;
-    NSString *result = [NSString stringWithUTF8String:s];
-    AXUIElementRef field = (__bridge AXUIElementRef)originalField;
+// Asked over Accessibility, so it is current even while the main thread is busy.
+static BOOL frontmost(pid_t pid) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, 0.3);
+    BOOL yes = [attr(app, @"AXFrontmost") boolValue];
+    CFRelease(app);
+    return yes;
+}
+static BOOL focusReturned(pid_t pid, id target, int tries) {
+    for (int i = 0; i < tries; i++) {
+        if (i)
+            usleep(40000);
+        if (frontmost(pid) && [focusedElement(pid, 0.3) isEqual:target])
+            return YES;
+    }
+    return NO;
+}
+// Chromium-based apps apply an edit only to the document that has focus, so the target app
+// comes back to the front (as it would after the popup closes) before anything is written.
+static BOOL bringForward(pid_t pid, id target) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!app || app.terminated)
+        return NO;
+    if (@available(macOS 14, *))
+        [NSApp yieldActivationToApplication:app];
+    [app activateWithOptions:0];
+    if (focusReturned(pid, target, 25))
+        return YES;
+    // In front, but focus did not come back to the control on its own: ask for it once.
+    if (!frontmost(pid))
+        return NO;
+    AXUIElementSetAttributeValue((__bridge AXUIElementRef)target, kAXFocusedAttribute, kCFBooleanTrue);
+    return focusReturned(pid, target, 10);
+}
+static void backToPopup(void) {
+    if (@available(macOS 14, *))
+        [NSApp activate];
+    else
+        [NSApp activateIgnoringOtherApps:YES];
+}
+// Whitespace-insensitive form for comparing what an editor reports: rich editors turn spaces
+// into no-break spaces, add paragraph breaks and object placeholders.
+static NSString *squash(NSString *s) {
+    if (![s isKindOfClass:NSString.class])
+        return nil;
+    NSMutableCharacterSet *gaps = NSCharacterSet.whitespaceAndNewlineCharacterSet.mutableCopy;
+    [gaps addCharactersInString:@"\uFFFC\u200B\u2028\u2029"];
+    NSArray *words = [s componentsSeparatedByCharactersInSet:gaps];
+    return [[words filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]]
+        componentsJoinedByString:@" "];
+}
+// Polls the text box until it shows the rewrite. On failure, says what it saw instead; only a
+// category, never the text itself.
+static BOOL confirmed(AXUIElementRef field, NSString *expected, NSString *valueBefore,
+                      BOOL unchangedIsRight, const char **seen) {
+    for (int i = 0; i < 15; i++) {
+        usleep(40000);
+        NSString *now = squash(attr(field, @"AXValue"));
+        if (!now) {
+            *seen = "the text became unreadable";
+            continue;
+        }
+        if ((!expected.length || [now containsString:expected]) &&
+            (unchangedIsRight || ![now isEqual:valueBefore]))
+            return YES;
+        *seen = [now isEqual:valueBefore] ? "the text box did not change"
+                                          : "the text box changed but does not show the rewrite";
+    }
+    return NO;
+}
+static int replaceFailed(const char *why) {
+    os_log(logger(), "replace failed: %{public}s", why);
+    backToPopup();
+    return SC_NOT_REPLACED;
+}
+
+int sc_replace(const char *s) {
+    NSString *result = s ? [NSString stringWithUTF8String:s] : nil;
     if (!result)
-        return false;
-    if (originalWhole) {
-        // Select the whole text, and write only once the field confirms that selection.
-        CFRange all = CFRangeMake(0, (CFIndex)originalText.length);
-        AXValueRef range = AXValueCreate(kAXValueCFRangeType, &all);
-        AXError err = AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute, range);
-        CFRelease(range);
+        return SC_NOT_REPLACED;
+    if (!sc_valid(true))
+        return SC_NOT_REPLACED;
+    // Keep our own references: nothing below may depend on state that sc_clear() resets.
+    id target = originalField;
+    NSString *before = [originalText copy];
+    BOOL whole = originalWhole;
+    Selection want = original;
+    AXUIElementRef field = (__bridge AXUIElementRef)target;
+    AXUIElementSetMessagingTimeout(field, 0.5);
+
+    if (!bringForward(want.pid, target))
+        return replaceFailed("could not return to the text box");
+    // Back in the app: the control must still hold the captured selection and text.
+    Selection sel = {0};
+    const char *why = NULL;
+    if (!readField(target, want.pid, &sel, NO, whole, 0.5, &why))
+        return replaceFailed(why);
+    if (whole || !equalSelection(want, sel)) {
+        // Select the captured range (or the whole text), and go on only once the control
+        // confirms that exactly the captured text is selected.
+        CFRange range = whole ? CFRangeMake(0, (CFIndex)before.length) : want.range;
+        AXValueRef box = AXValueCreate(kAXValueCFRangeType, &range);
+        AXError err = AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute, box);
+        CFRelease(box);
         BOOL selected = NO;
-        for (int i = 0; !err && !selected && i < 6; i++) {
+        for (int i = 0; !err && !selected && i < 8; i++) {
             if (i)
                 usleep(40000);
-            selected = [originalText isEqual:attr(field, @"AXSelectedText")];
+            selected = [before isEqual:attr(field, @"AXSelectedText")];
         }
         if (!selected)
-            return false;
+            return replaceFailed("could not select the original text again");
+    } else if (![before isEqual:attr(field, @"AXSelectedText")]) {
+        return replaceFailed("text changed");
     }
-    return AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute, (__bridge CFTypeRef)result) ==
-           kAXErrorSuccess;
+
+    NSString *rawBefore = attr(field, @"AXValue");
+    NSString *valueBefore = squash(rawBefore);
+    NSString *expected = squash(result);
+    BOOL unchangedIsRight = [valueBefore isEqual:expected] || [squash(before) isEqual:expected];
+
+    // First choice: replace only the selected text, so formatting elsewhere and the app's own
+    // Undo stay intact. This is what native text views (TextEdit, Notes, Mail) apply.
+    AXError err = AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute, (__bridge CFTypeRef)result);
+    if (!valueBefore) {
+        if (err)
+            return replaceFailed("the app refused the edit");
+        os_log(logger(), "replaced (unconfirmed: the app does not expose its text)");
+        return SC_UNCONFIRMED;
+    }
+    const char *seen = "the app refused the edit";
+    if (!err && confirmed(field, expected, valueBefore, unchangedIsRight, &seen)) {
+        os_log(logger(), "replaced and confirmed (%lu UTF-16 units)", (unsigned long)result.length);
+        return SC_REPLACED;
+    }
+    os_log(logger(), "selected-text edit not applied (%{public}s); trying whole-text edit", seen);
+
+    // Rich editors in web views (ChatGPT, Claude) accept that edit but never apply it, while they
+    // do apply a write of the box's whole text. Write the same result that way, and only while the
+    // box still holds exactly what was captured, at the captured place.
+    NSString *raw = attr(field, @"AXValue");
+    NSRange at = whole ? NSMakeRange(0, before.length)
+                       : NSMakeRange((NSUInteger)want.range.location, (NSUInteger)want.range.length);
+    Boolean canSet = false;
+    if (![raw isKindOfClass:NSString.class] || ![raw isEqual:rawBefore] || NSMaxRange(at) > raw.length ||
+        ![[raw substringWithRange:at] isEqual:before])
+        return replaceFailed("the text box changed during the edit");
+    if (AXUIElementIsAttributeSettable(field, kAXValueAttribute, &canSet) || !canSet)
+        return replaceFailed("the text box accepts neither kind of edit");
+    NSString *full = [raw stringByReplacingCharactersInRange:at withString:result];
+    if (AXUIElementSetAttributeValue(field, kAXValueAttribute, (__bridge CFTypeRef)full))
+        return replaceFailed("the app refused the whole-text edit");
+    if (confirmed(field, expected, valueBefore, unchangedIsRight, &seen)) {
+        // Leave the caret after the rewrite, as typing it would.
+        CFRange caret = CFRangeMake((CFIndex)(at.location + result.length), 0);
+        AXValueRef box = AXValueCreate(kAXValueCFRangeType, &caret);
+        AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute, box);
+        CFRelease(box);
+        os_log(logger(), "replaced and confirmed with whole-text edit (%lu UTF-16 units)",
+               (unsigned long)result.length);
+        return SC_REPLACED;
+    }
+    os_log(logger(), "replace not confirmed: %{public}s", seen);
+    backToPopup();
+    return SC_UNCONFIRMED;
 }
 
 bool sc_copy(const char *s) {
@@ -323,6 +558,12 @@ bool sc_copy(const char *s) {
 - (void)mouseDown:(NSEvent *)event {
     if (trigger)
         trigger();
+}
+// VoiceOver, Voice Control and other assistive tools press buttons this way.
+- (BOOL)accessibilityPerformPress {
+    if (trigger)
+        trigger();
+    return YES;
 }
 @end
 

@@ -1,21 +1,6 @@
-use serde_json::{json, Value};
+use crate::prompt::{self, Gap};
+use serde_json::Value;
 use std::time::Duration;
-
-const INSTRUCTION: &str = r#"You edit a prompt that someone is about to send to another AI. Write the improved message AS THE ORIGINAL USER, addressed to that AI. Output only that single ready-to-paste message, in the original language.
-
-Keep the original task, speaker, recipient, tone, constraints, names, code and facts. For a command, lead with an action verb and tell the recipient to do the work. For a question, preserve what the user wants to learn. Do not answer, execute, or comment on the input. Never turn a task into a request for the user to supply details. Leave unknowns open. The recipient may already have the relevant context.
-
-Improve clarity with concrete steps or a success check when useful. Do not assume a specific technology, cause, platform, or extra deliverable. Keep simple requests brief. No preface, quotation marks, alternatives, or labels.
-
-Example input: fix the broken checkout
-Example output: Investigate why checkout is failing, fix the underlying issue, and verify that a customer can complete a purchase.
-Example input: make this shorter
-Example output: Shorten this while preserving the main points and tone."#;
-
-fn payload(model: &str, text: &str) -> Value {
-    json!({"model":model, "stream":true,
-           "messages":[{"role":"system","content":INSTRUCTION},{"role":"user","content":text}]})
-}
 
 fn failure(status: u16) -> &'static str {
     match status {
@@ -69,23 +54,98 @@ impl Stream {
         Ok(false)
     }
 
-    fn finish(self, done: bool) -> Result<String, &'static str> {
+    /// Copies the part of the output that is safe to show into `shown`.
+    /// Returns true only when it changed, so a hidden gaps section never triggers an update.
+    fn reveal(&self, shown: &mut String) -> bool {
+        let visible = prompt::visible(&self.result);
+        if visible == shown.as_str() {
+            return false;
+        }
+        shown.clear();
+        shown.push_str(visible);
+        true
+    }
+
+    /// The finished rewrite and the model's open questions, kept apart.
+    fn finish(self, done: bool) -> Result<(String, Vec<Gap>), &'static str> {
         if !done && !self.stopped {
             return Err("Connection interrupted. Retry to get a complete rewrite.");
         }
-        let text = self.result.trim();
+        let (text, gaps) = prompt::split_gaps(&self.result);
         if text.is_empty() {
             return Err("The model returned no text. Try again or change models.");
         }
-        Ok(text.to_owned())
+        Ok((text, gaps))
     }
 }
 
+/// Remaining OpenRouter credits in USD. `scope` is "account" for the whole
+/// account balance, or "key" when only this key's spending cap is visible.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct Credits {
+    pub remaining: f64,
+    pub scope: &'static str,
+}
+
+// GET /credits answers only admin or management keys; GET /key answers any key.
+fn account_balance(body: &Value) -> Option<f64> {
+    let d = &body["data"];
+    Some(d["total_credits"].as_f64()? - d["total_usage"].as_f64()?)
+}
+fn key_balance(body: &Value) -> Option<f64> {
+    body["data"]["limit_remaining"].as_f64()
+}
+
+pub async fn credits() -> Result<Credits, &'static str> {
+    let key = tauri::async_runtime::spawn_blocking(crate::read_key)
+        .await
+        .ok()
+        .flatten()
+        .ok_or("Add an OpenRouter key in Settings to see your credits.")?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| failure(500))?;
+    let get = |path: &'static str| {
+        let request = client
+            .get(format!("https://openrouter.ai/api/v1/{path}"))
+            .bearer_auth(&key);
+        async move {
+            let response = request
+                .send()
+                .await
+                .map_err(|_| "Cannot reach OpenRouter. Check your internet connection.")?;
+            match response.status().as_u16() {
+                401 => Err(failure(401)),
+                s if !(200..300).contains(&s) => Ok(None),
+                _ => Ok(response.json::<Value>().await.ok()),
+            }
+        }
+    };
+    if let Some(remaining) = get("credits").await?.as_ref().and_then(account_balance) {
+        return Ok(Credits {
+            remaining,
+            scope: "account",
+        });
+    }
+    match get("key").await? {
+        Some(body) => key_balance(&body)
+            .map(|remaining| Credits {
+                remaining,
+                scope: "key",
+            })
+            .ok_or("OpenRouter shares the account balance only with admin keys, and this key has no spending limit."),
+        None => Err("OpenRouter could not report your credits. Please retry."),
+    }
+}
+
+/// Streams a rewrite for `payload` (built by `prompt::payload`). `update` receives the
+/// visible text so far, and is called only when it changes.
 pub async fn enhance(
-    model: String,
-    prompt: String,
+    payload: Value,
     update: impl Fn(&str),
-) -> Result<String, &'static str> {
+) -> Result<(String, Vec<Gap>), &'static str> {
     let key = tauri::async_runtime::spawn_blocking(crate::read_key)
         .await
         .ok()
@@ -99,7 +159,7 @@ pub async fn enhance(
     let mut response = client
         .post("https://openrouter.ai/api/v1/chat/completions")
         .bearer_auth(key)
-        .json(&payload(&model, &prompt))
+        .json(&payload)
         .send()
         .await
         .map_err(|_| "Cannot reach OpenRouter. Check your internet connection.")?;
@@ -107,18 +167,17 @@ pub async fn enhance(
         return Err(failure(response.status().as_u16()));
     }
     let mut stream = Stream::default();
+    let mut shown = String::new();
     while let Some(part) = response
         .chunk()
         .await
         .map_err(|_| "Connection interrupted. Please retry.")?
     {
-        let previous = stream.result.len();
-        let done = stream.feed(&part)?;
-        if done {
+        if stream.feed(&part)? {
             return stream.finish(true);
         }
-        if previous != stream.result.len() {
-            update(&stream.result);
+        if stream.reveal(&mut shown) {
+            update(&shown);
         }
     }
     stream.finish(false)
@@ -127,14 +186,7 @@ pub async fn enhance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn selected_text_only() {
-        let text = "  fix \"login\" 🪄\n";
-        let p = payload("provider/model", text);
-        assert_eq!(p["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(p["messages"][1], json!({"role":"user","content":text}));
-        assert_eq!(p.as_object().unwrap().len(), 3);
-    }
+    use serde_json::json;
     #[test]
     fn arbitrary_chunk_boundaries() {
         let bytes=": hello\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"✨\"}}]}\r\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" fix\"}}]}\n\ndata: [DONE]\n";
@@ -144,8 +196,18 @@ mod tests {
                 .as_bytes()
                 .chunks(n)
                 .any(|chunk| s.feed(chunk).unwrap()));
-            assert_eq!(s.finish(true).unwrap(), "✨ fix");
+            assert_eq!(s.finish(true).unwrap(), ("✨ fix".into(), vec![]));
         }
+    }
+    #[test]
+    fn credit_balances() {
+        let account = json!({"data":{"total_credits":25.0,"total_usage":7.5}});
+        assert_eq!(account_balance(&account), Some(17.5));
+        assert_eq!(account_balance(&json!({"error":{"code":403}})), None);
+        let capped = json!({"data":{"limit":500,"limit_remaining":406.5,"usage":93.5}});
+        assert_eq!(key_balance(&capped), Some(406.5));
+        let unlimited = json!({"data":{"limit":null,"limit_remaining":null,"usage":3.2}});
+        assert_eq!(key_balance(&unlimited), None);
     }
     #[test]
     fn incomplete_or_failed_responses_cannot_replace() {
@@ -161,5 +223,57 @@ mod tests {
         }
         .finish(false)
         .is_err());
+    }
+    #[test]
+    fn gaps_never_reach_streamed_or_final_text() {
+        let event = |t: &str| format!("data: {}\n\n", json!({"choices":[{"delta":{"content":t}}]}));
+        let parts = [
+            "Write an ",
+            "announcement.",
+            "\n<<",
+            "<GA",
+            "PS>>>\nChan",
+            "nel | blog | email\n",
+        ];
+        let mut bytes: String = parts.iter().map(|p| event(p)).collect();
+        bytes.push_str("data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n");
+        for n in 1..=bytes.len() {
+            let (mut s, mut shown, mut updates) = (Stream::default(), String::new(), vec![]);
+            let mut done = false;
+            for chunk in bytes.as_bytes().chunks(n) {
+                done = s.feed(chunk).unwrap();
+                if done {
+                    break;
+                }
+                if s.reveal(&mut shown) {
+                    updates.push(shown.clone());
+                }
+            }
+            assert!(done);
+            for u in &updates {
+                assert!(
+                    !u.contains('<') && !u.contains("GAPS") && !u.contains("Chan"),
+                    "{u:?}"
+                );
+            }
+            // Updates fire only on change.
+            assert!(updates.windows(2).all(|w| w[0] != w[1]));
+            let (text, gaps) = s.finish(true).unwrap();
+            assert_eq!(text, "Write an announcement.");
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(gaps[0].label, "Channel");
+        }
+    }
+    #[test]
+    fn a_response_with_only_gaps_is_an_error() {
+        let s = Stream {
+            result: "\n<<<GAPS>>>\nAudience | users".into(),
+            stopped: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            s.finish(false).unwrap_err(),
+            "The model returned no text. Try again or change models."
+        );
     }
 }
