@@ -1,6 +1,6 @@
 {
   "name": "spellcraft-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "test": "playwright test",
     "tauri": "tauri",
-    "package": "bash scripts/package.sh"
+    "package": "bash scripts/package.sh",
+    "eval": "cargo run --release --manifest-path evals/Cargo.toml --"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

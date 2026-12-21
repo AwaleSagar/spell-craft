@@ -1,11 +1,22 @@
-import { useState, useEffect, useRef, type ReactNode } from "react";
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Check,
   CheckCircle2,
+  ChevronDown,
   CircleAlert,
+  Eye,
+  EyeOff,
   LoaderCircle,
   LockKeyhole,
   RefreshCw,
@@ -14,8 +25,31 @@ import {
   X,
 } from "lucide-react";
 import logo from "./mark.svg";
+import { diffWords } from "./diff";
+import { LINT_TIP, needsTip } from "./lint";
 import "./style.css";
 
+type Profile = "general" | "chat" | "coding" | "image" | "human";
+type Mode = "polish" | "clarify" | "spec" | "shorten";
+type Clarification = { label: string; answer: string };
+type Gap = { label: string; options: string[] };
+const profileNames: Record<Profile, string> = {
+  general: "General",
+  chat: "Chat assistant",
+  coding: "Coding agent",
+  image: "Image generator",
+  human: "Person",
+};
+const modeNames: Record<Mode, string> = {
+  polish: "Polish",
+  clarify: "Clarify",
+  spec: "Spec",
+  shorten: "Shorten",
+};
+const isProfile = (p: unknown): p is Profile =>
+  typeof p === "string" && Object.hasOwn(profileNames, p);
+const isMode = (m: unknown): m is Mode =>
+  typeof m === "string" && Object.hasOwn(modeNames, m);
 type Settings = {
   model: string;
   shortcut: string;
@@ -25,8 +59,27 @@ type Settings = {
   access: boolean;
   onboarded: boolean;
   registered: boolean;
+  gaps: boolean;
+  credits: boolean;
+  spellbook: string;
+  notes: Partial<Record<Profile, string>>;
+  modes: Partial<Record<Profile, Mode>>;
+  overrides: Record<string, { profile: Profile; app: string }>;
 };
-type Configure = (action: string, value?: string) => Promise<void>;
+// Older backends omit the newer fields.
+const withDefaults = (s: Partial<Settings>) =>
+  ({
+    ...s,
+    gaps: s.gaps ?? true,
+    credits: s.credits ?? false,
+    spellbook: s.spellbook ?? "",
+    notes: s.notes ?? {},
+    modes: s.modes ?? {},
+    overrides: s.overrides ?? {},
+  }) as Settings;
+// Resolves to false when the backend refused the change (the error is shown).
+type Configure = (action: string, value?: string) => Promise<boolean>;
+type Credits = { remaining: number; scope: "account" | "key" };
 type View = {
   id: number;
   revision: number;
@@ -36,7 +89,26 @@ type View = {
   manual: boolean;
   replace: boolean;
   lost: boolean;
+  original: string;
+  profile: Profile;
+  mode: Mode;
+  gaps: Gap[];
+  clarifications: Clarification[];
+  app: string;
 };
+// Older backends, and the first status call, may omit the newer fields.
+const normalize = (v: Partial<View>) =>
+  ({
+    ...v,
+    text: v.text ?? "",
+    error: v.error ?? "",
+    original: v.original ?? "",
+    profile: isProfile(v.profile) ? v.profile : "general",
+    mode: isMode(v.mode) ? v.mode : "clarify",
+    gaps: Array.isArray(v.gaps) ? v.gaps : [],
+    clarifications: Array.isArray(v.clarifications) ? v.clarifications : [],
+    app: v.app ?? "",
+  }) as View;
 const models: Record<string, string> = {
   "deepseek/deepseek-v4.1-flash-1214": "DeepSeek V4.1 Flash",
   "mistralai/mistral-5-flash": "Mistral 5 Flash",
@@ -136,15 +208,266 @@ function Shortcut({
     </button>
   );
 }
+const usd = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+});
+// The balance is masked like a password unless the user chooses to see it.
+// The eye button saves that choice as a setting: while it is on, a fresh
+// balance is fetched each time Settings opens; while it is off, the number is
+// neither fetched nor in the page.
+function CreditsRow({
+  on,
+  save,
+  fail,
+}: {
+  on: boolean;
+  save: (on: boolean) => Promise<boolean>;
+  fail: (message: string) => void;
+}) {
+  const [credits, setCredits] = useState<Credits>();
+  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
+  const asked = useRef(false);
+  const latest = useRef(on);
+  latest.current = on;
+  const hide = () => {
+    request.current++;
+    setCredits(undefined);
+    setLoading(false);
+  };
+  const load = async () => {
+    const id = ++request.current;
+    // A reveal the user just asked for is undone if it fails; a failed lookup
+    // when Settings opens leaves their saved choice alone.
+    const revert = asked.current;
+    asked.current = false;
+    setLoading(true);
+    fail("");
+    try {
+      const next = await invoke<Credits>("credits");
+      if (id === request.current) setCredits(next);
+    } catch (e) {
+      if (id !== request.current) return;
+      setCredits(undefined);
+      // Saving clears the error line, so turn the setting off first.
+      if (revert) await save(false);
+      fail(String(e));
+    } finally {
+      if (id === request.current) setLoading(false);
+    }
+  };
+  useEffect(() => {
+    if (on) void load();
+    else hide();
+  }, [on]);
+  useEffect(() => {
+    // Settings reopened: refresh the balance if it is shown, else keep it out.
+    const off = listen("refresh", () =>
+      latest.current ? void load() : hide(),
+    );
+    return () => {
+      void off.then((f) => f());
+    };
+  }, []);
+  const toggle = () => {
+    asked.current = !on;
+    void save(!on);
+  };
+  const label = on ? "Hide credits" : "Show credits";
+  return (
+    <Row
+      title="Remaining credits"
+      desc={
+        !credits
+          ? on
+            ? "Your OpenRouter balance."
+            : "Your OpenRouter balance. Click the eye to show it here."
+          : credits.scope === "account"
+            ? "Your OpenRouter account balance."
+            : "Left on this key’s spending limit."
+      }
+    >
+      <output
+        className={"credits " + (credits ? "" : "masked")}
+        aria-label="Remaining credits"
+      >
+        {credits ? usd.format(credits.remaining) : "••••••"}
+      </output>
+      <button
+        className="icon"
+        title={label}
+        aria-label={label}
+        aria-pressed={on}
+        onClick={toggle}
+      >
+        {loading ? (
+          <LoaderCircle size={15} className="spin" />
+        ) : on ? (
+          <EyeOff size={15} />
+        ) : (
+          <Eye size={15} />
+        )}
+      </button>
+    </Row>
+  );
+}
+const NOTE_LIMIT = 600;
+// Counts characters as the backend does (code points, not UTF-16 units).
+const length = (text: string) => [...text].length;
+// One Spellbook note. Edits stay local until the field loses focus; a refresh
+// from the backend never overwrites text the user is typing.
+function SpellbookNote({
+  id,
+  label,
+  saved,
+  placeholder,
+  configure,
+  action,
+}: {
+  id: string;
+  label: string;
+  saved: string;
+  placeholder: string;
+  configure: Configure;
+  action: string;
+}) {
+  const [text, setText] = useState(saved);
+  const editing = useRef(false);
+  // Text sent but not yet reflected in `saved`, so a quick refocus does not
+  // send it twice.
+  const sending = useRef<string>(undefined);
+  useEffect(() => {
+    sending.current = undefined;
+    if (!editing.current) setText(saved);
+  }, [saved]);
+  const count = length(text);
+  const over = count > NOTE_LIMIT;
+  return (
+    <div className="spell">
+      <div className="spell-head">
+        <label htmlFor={id}>{label}</label>
+        <span id={id + "-count"} className={"count " + (over ? "danger" : "")}>
+          {count}/{NOTE_LIMIT}
+        </span>
+      </div>
+      <textarea
+        id={id}
+        rows={2}
+        value={text}
+        placeholder={placeholder}
+        aria-invalid={over}
+        aria-describedby={id + "-count"}
+        onFocus={() => (editing.current = true)}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={async () => {
+          editing.current = false;
+          if (text === saved || text === sending.current) return;
+          sending.current = text;
+          if (!(await configure(action, text))) sending.current = undefined;
+        }}
+      />
+    </div>
+  );
+}
+function Spellbook({
+  settings: s,
+  configure,
+}: {
+  settings: Settings;
+  configure: Configure;
+}) {
+  const placeholders: Record<string, string> = {
+    chat: "Example: Answer in plain language and keep it brief.",
+    coding:
+      "Example: Rust and TypeScript. Tests use cargo test and Playwright.",
+    image: "Example: Flat illustration style, muted colors.",
+    human: "Example: Friendly but direct. My team uses first names.",
+  };
+  return (
+    <section aria-labelledby="spellbook-title">
+      <div className="heading">
+        <h2 id="spellbook-title">Spellbook</h2>
+        <p>
+          Stays on this Mac. Sent with a rewrite only for the destination it
+          belongs to.
+        </p>
+      </div>
+      <div className="group">
+        <SpellbookNote
+          id="note-all"
+          label="All destinations"
+          saved={s.spellbook}
+          placeholder="Example: I’m a backend engineer. I prefer concise answers."
+          configure={configure}
+          action="spellbook"
+        />
+        {(["chat", "coding", "image", "human"] as const).map((p) => (
+          <SpellbookNote
+            key={p}
+            id={"note-" + p}
+            label={profileNames[p]}
+            saved={s.notes[p] ?? ""}
+            placeholder={placeholders[p]}
+            configure={configure}
+            action={"note." + p}
+          />
+        ))}
+      </div>
+    </section>
+  );
+}
+function Destinations({
+  settings: s,
+  configure,
+}: {
+  settings: Settings;
+  configure: Configure;
+}) {
+  const apps = Object.entries(s.overrides).sort(([a, x], [b, y]) =>
+    (x.app || a).localeCompare(y.app || b),
+  );
+  if (!apps.length) return null;
+  return (
+    <section aria-labelledby="destinations-title">
+      <div className="heading">
+        <h2 id="destinations-title">App destinations</h2>
+        <p>
+          Chosen in the popup. Forget an app to detect it automatically again.
+        </p>
+      </div>
+      <div className="group">
+        {apps.map(([bundle, o]) => (
+          <Row
+            key={bundle}
+            title={o.app || bundle}
+            desc={isProfile(o.profile) ? profileNames[o.profile] : o.profile}
+          >
+            <button
+              className="push"
+              aria-label={`Forget ${o.app || bundle}`}
+              onClick={() => configure("forget", bundle)}
+            >
+              Forget
+            </button>
+          </Row>
+        ))}
+      </div>
+    </section>
+  );
+}
 function Preferences() {
   const [s, set] = useState<Settings>();
   const [error, fail] = useState("");
   const [custom, setCustom] = useState(false);
   const [model, setModel] = useState("");
+  // Remounts the credits row when the key changes, so it shows the new key's
+  // balance (or nothing, if showing credits is off).
+  const [keyChanges, keyChanged] = useState(0);
   useEffect(() => {
     const refresh = () => {
       invoke<Settings>("settings")
-        .then(set)
+        .then((next) => set(withDefaults(next)))
         .catch((e) => fail(String(e)));
     };
     refresh();
@@ -159,10 +482,13 @@ function Preferences() {
     fail("");
     try {
       const next = await invoke<Settings>("configure", { action, value });
-      set(next);
+      set(withDefaults(next));
       setCustom(false);
+      if (action === "key" || action === "remove") keyChanged((n) => n + 1);
+      return true;
     } catch (e) {
       fail(String(e));
+      return false;
     }
   };
   const setup = s && !s.onboarded;
@@ -314,7 +640,25 @@ function Preferences() {
           <>
             <div className="group">
               {key}
+              {s.connected && (
+                <CreditsRow
+                  key={keyChanges}
+                  on={s.credits}
+                  save={(on) => configure("credits", String(on))}
+                  fail={fail}
+                />
+              )}
               {modelRow}
+              <Row
+                title="Clarifying questions"
+                desc="Offers one-click answers when a prompt leaves something open."
+              >
+                <Toggle
+                  label="Clarifying questions"
+                  checked={s.gaps}
+                  toggle={() => configure("gaps", String(!s.gaps))}
+                />
+              </Row>
             </div>
             <div className="group">
               {access}
@@ -346,6 +690,8 @@ function Preferences() {
                 />
               </Row>
             </div>
+            <Spellbook settings={s} configure={configure} />
+            <Destinations settings={s} configure={configure} />
           </>
         )}
       </div>
@@ -384,25 +730,215 @@ function Preferences() {
   );
 }
 
+const modeList = Object.keys(modeNames) as Mode[];
+function DestinationMenu({
+  profile,
+  app,
+  choose,
+}: {
+  profile: Profile;
+  app: string;
+  choose: (p: Profile) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    box.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+    const away = (e: MouseEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", away);
+    return () => document.removeEventListener("mousedown", away);
+  }, [open]);
+  const close = () => {
+    setOpen(false);
+    button.current?.focus();
+  };
+  const name = profileNames[profile] + (app ? ` · ${app}` : "");
+  return (
+    <div className="destination" ref={box}>
+      <button
+        ref={button}
+        className="menu-button"
+        title="Destination"
+        aria-label={`Destination: ${name}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <span className="name">{profileNames[profile]}</span>
+        {app && <span className="app">· {app}</span>}
+        <ChevronDown size={12} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          aria-label="Destination"
+          className="menu"
+          onKeyDown={(e) => {
+            const items = [
+              ...e.currentTarget.querySelectorAll<HTMLElement>(
+                "[role=menuitemradio]",
+              ),
+            ];
+            const at = items.indexOf(document.activeElement as HTMLElement);
+            if (e.key === "Escape") {
+              // Closes the menu only, not the popup.
+              e.stopPropagation();
+              close();
+            } else if (e.key === "Tab") {
+              setOpen(false);
+            } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              const step = e.key === "ArrowDown" ? 1 : -1;
+              items[(at + step + items.length) % items.length]?.focus();
+            }
+          }}
+        >
+          {(Object.entries(profileNames) as [Profile, string][]).map(
+            ([p, label]) => (
+              <button
+                key={p}
+                role="menuitemradio"
+                aria-checked={p === profile}
+                onClick={() => {
+                  close();
+                  if (p !== profile) choose(p);
+                }}
+              >
+                <span className="check">
+                  {p === profile && <Check size={13} />}
+                </span>
+                {label}
+              </button>
+            ),
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+function Modes({ mode, choose }: { mode: Mode; choose: (m: Mode) => void }) {
+  return (
+    <div className="segmented" role="group" aria-label="Mode">
+      {modeList.map((m, i) => (
+        <button
+          key={m}
+          aria-pressed={m === mode}
+          title={`${modeNames[m]} (⌘${i + 1})`}
+          onClick={() => choose(m)}
+        >
+          {modeNames[m]}
+        </button>
+      ))}
+    </div>
+  );
+}
+// The backend caps clarification labels at 40 characters.
+const clip = (label: string) => [...label].slice(0, 40).join("");
+function Gaps({
+  gaps,
+  clarifications,
+  clarify,
+}: {
+  gaps: Gap[];
+  clarifications: Clarification[];
+  clarify: (label: string, answer: string) => void;
+}) {
+  const [other, setOther] = useState<string>();
+  const [answer, setAnswer] = useState("");
+  const applied = (label: string, option: string) =>
+    clarifications.some((c) => c.label === clip(label) && c.answer === option);
+  return (
+    <div className="gaps">
+      {gaps.map((g) => (
+        <div className="gap" key={g.label} role="group" aria-label={g.label}>
+          <span className="gap-label" aria-hidden>
+            {g.label}
+          </span>
+          {g.options.map((o) => (
+            <button
+              key={o}
+              className="chip"
+              aria-pressed={applied(g.label, o)}
+              onClick={() => clarify(clip(g.label), o)}
+            >
+              {o}
+            </button>
+          ))}
+          {other === g.label ? (
+            <input
+              autoFocus
+              className="chip-input"
+              aria-label={`Other answer for ${g.label}`}
+              placeholder="Your answer"
+              maxLength={200}
+              value={answer}
+              onChange={(e) => setAnswer(e.target.value)}
+              onBlur={() => !answer.trim() && setOther(undefined)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && answer.trim()) {
+                  e.preventDefault();
+                  clarify(clip(g.label), answer.trim());
+                  setOther(undefined);
+                } else if (e.key === "Escape") {
+                  // Closes the field only, not the popup.
+                  e.stopPropagation();
+                  setOther(undefined);
+                }
+              }}
+            />
+          ) : (
+            <button
+              className="chip other"
+              aria-label={`Other answer for ${g.label}…`}
+              onClick={() => {
+                setAnswer("");
+                setOther(g.label);
+              }}
+            >
+              Other…
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+const DIFF_KEY = "spellcraft.diff";
 function Popup() {
   const [view, set] = useState<View>();
   const [draft, write] = useState("");
   const [copied, copy] = useState(false);
   const [error, fail] = useState("");
+  const [tip, setTip] = useState(false);
+  const [changes, showChanges] = useState(() => {
+    try {
+      return localStorage.getItem(DIFF_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
   const output = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const current = useRef<View>(undefined);
+  current.current = view;
   useEffect(() => {
     const focusInput = () => input.current?.focus();
     window.addEventListener("focus", focusInput);
     return () => window.removeEventListener("focus", focusInput);
   }, []);
   useEffect(() => {
-    const accept = (v: View) =>
+    const accept = (raw: View) => {
+      const v = normalize(raw);
       set((old) =>
         !old || v.id > old.id || (old.id === v.id && v.revision > old.revision)
           ? v
           : old,
       );
+    };
     const off = listen<View>("rewrite", (e) => accept(e.payload));
     void off.then(() => invoke<View>("status").then(accept));
     return () => {
@@ -411,6 +947,7 @@ function Popup() {
   }, []);
   const id = view?.id;
   const action = async (name: string, value = "") => {
+    if (name !== "check") fail("");
     try {
       await invoke("act", { action: name, id, value });
       if (name === "copy") {
@@ -421,13 +958,40 @@ function Popup() {
       fail(String(e));
     }
   };
+  // Mode and destination apply in any phase; the backend reruns the rewrite
+  // unless the user is still typing.
+  const chooseMode = (m: Mode) => {
+    const v = current.current;
+    if (!v || v.mode === m) return;
+    void action("mode", m);
+    if (v.phase === "input") input.current?.focus();
+  };
+  const chooseProfile = (p: Profile) => {
+    void action("profile", p);
+    if (current.current?.phase === "input") input.current?.focus();
+  };
   useEffect(() => {
-    write("");
+    // A rewrite swapped into the popup (Replace with no target) arrives as an
+    // input view that already carries text; start editing from it.
+    const v = current.current;
+    write(v?.phase === "input" ? v.text : "");
     copy(false);
     fail("");
     if (id === undefined) return;
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") void action("dismiss");
+      const n = Number(e.key);
+      if (
+        e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        n >= 1 &&
+        n <= 4
+      ) {
+        e.preventDefault();
+        chooseMode(modeList[n - 1]);
+      }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -442,8 +1006,34 @@ function Popup() {
       output.current.scrollTop = output.current.scrollHeight;
     if (output.current && view?.phase === "ready") output.current.scrollTop = 0;
   }, [view?.text, view?.phase]);
+  // Local lint, shown once typing pauses and hidden as soon as it no longer applies.
+  useEffect(() => {
+    if (view?.phase !== "input" || !needsTip(draft)) {
+      setTip(false);
+      return;
+    }
+    const timer = setTimeout(() => setTip(true), 400);
+    return () => clearTimeout(timer);
+  }, [draft, view?.phase]);
+  const canDiff = view?.phase === "ready" && !!view.original.trim();
+  const parts = useMemo(
+    () => (canDiff && changes ? diffWords(view.original, view.text) : null),
+    [canDiff, changes, view?.original, view?.text],
+  );
   if (!view?.phase) return null;
-  const { phase, replace, lost } = view;
+  const { phase, replace, lost, gaps, clarifications } = view;
+  const showGaps = phase === "ready" && gaps.length > 0;
+  const showPills =
+    phase !== "input" && phase !== "error" && clarifications.length > 0;
+  const toggleChanges = () => {
+    const next = !changes;
+    showChanges(next);
+    try {
+      localStorage.setItem(DIFF_KEY, String(next));
+    } catch {
+      // The choice then lasts only while the popup is open.
+    }
+  };
   return (
     <main className="popup">
       <header data-tauri-drag-region>
@@ -465,6 +1055,14 @@ function Popup() {
           <X size={15} />
         </button>
       </header>
+      <div className="controls">
+        <DestinationMenu
+          profile={view.profile}
+          app={view.app}
+          choose={chooseProfile}
+        />
+        <Modes mode={view.mode} choose={chooseMode} />
+      </div>
       {phase === "input" ? (
         <textarea
           ref={input}
@@ -486,13 +1084,54 @@ function Popup() {
         </div>
       ) : (
         <div className="output" ref={output}>
-          {view.text}
+          {parts
+            ? parts.map((p, i) =>
+                p.kind === "add" ? (
+                  <ins key={i}>{p.text}</ins>
+                ) : p.kind === "del" ? (
+                  <del key={i}>{p.text}</del>
+                ) : (
+                  <Fragment key={i}>{p.text}</Fragment>
+                ),
+              )
+            : view.text}
           {phase === "streaming" && <span className="cursor" />}
         </div>
       )}
+      {(showGaps || showPills) && (
+        // Answers and open questions share one scrolling panel below the rewrite.
+        <section className="extras" aria-label="Clarifying questions">
+          {showPills && (
+            <ul className="pills" aria-label="Applied answers">
+              {clarifications.map((c) => (
+                <li key={c.label}>
+                  {c.label}: {c.answer}
+                </li>
+              ))}
+            </ul>
+          )}
+          {showGaps && (
+            <Gaps
+              key={`${id}.${view.revision}`}
+              gaps={gaps}
+              clarifications={clarifications}
+              clarify={(label, answer) =>
+                void action("clarify", JSON.stringify({ label, answer }))
+              }
+            />
+          )}
+        </section>
+      )}
+      {phase === "input" && tip && !error && (
+        <p className="lost" role="status">
+          {LINT_TIP}
+        </p>
+      )}
       {(error || (lost && phase === "ready")) && (
         <p role="status" className="lost">
-          {error || "The selection changed. Copy the rewrite to use it."}
+          {error ||
+            view.error ||
+            "The selection changed. Copy the rewrite, or Replace to keep editing it here."}
         </p>
       )}
       <footer>
@@ -531,6 +1170,15 @@ function Popup() {
                 Retry
               </button>
             )}
+            {canDiff && (
+              <button
+                className="retry"
+                aria-pressed={changes}
+                onClick={toggleChanges}
+              >
+                Show changes
+              </button>
+            )}
             <span className="space" />
             {phase === "error" ? (
               <button
@@ -547,10 +1195,17 @@ function Popup() {
                 >
                   {copied ? "Copied" : "Copy"}
                 </button>
-                {replace && (
+                {phase === "ready" && (
+                  // In place when Spellcraft has a safe target; otherwise the
+                  // rewrite replaces the prompt in this popup for further editing.
                   <button
-                    className="push default"
-                    onClick={() => action("replace")}
+                    className={replace ? "push default" : "push"}
+                    title={
+                      replace
+                        ? "Replace the selected text with this rewrite"
+                        : "Replace your prompt here with this rewrite to keep editing"
+                    }
+                    onClick={() => action(replace ? "replace" : "swap")}
                   >
                     Replace
                   </button>

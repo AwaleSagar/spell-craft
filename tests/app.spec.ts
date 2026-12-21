@@ -11,19 +11,49 @@ test.beforeEach(async ({ page }) => {
       onboarded: false,
       floating: false,
       login: false,
+      gaps: true,
+      credits: false,
+      spellbook: "",
+      notes: {},
+      modes: {},
+      overrides: {
+        "com.todesktop.cursor": { profile: "coding", app: "Cursor" },
+        "com.tinyspeck.slackmacgap": { profile: "human", app: "Slack" },
+      },
     };
     w.commands = [];
+    w.configs = [];
+    w.creditCalls = 0;
+    w.creditResult = { remaining: 17.5, scope: "account" };
     w.__TAURI_INTERNALS__ = {
       transformCallback: (fn: Function) => fn,
       invoke: async (cmd: string, args: any = {}) => {
         if (cmd === "plugin:event|listen") {
-          w[args.event] = args.handler;
+          // Several components listen to "refresh"; call every handler.
+          const handlers = ((w.listeners ??= {})[args.event] ??= []);
+          handlers.push(args.handler);
+          w[args.event] = (e: any) => handlers.forEach((h: Function) => h(e));
           return 1;
+        }
+        if (cmd === "credits") {
+          w.creditCalls++;
+          if (w.creditResult instanceof Error) throw w.creditResult.message;
+          return w.creditResult;
         }
         if (cmd === "settings") return { ...state };
         if (cmd === "configure") {
           const { action, value } = args;
-          if (action === "finish") state.onboarded = true;
+          w.configs.push({ action, value });
+          const note = /^note\.(chat|coding|image|human)$/.exec(action);
+          if ((action === "spellbook" || note) && [...value].length > 600)
+            throw "Keep notes under 600 characters.";
+          if (note) {
+            state.notes = { ...state.notes, [note[1]]: value };
+            if (!value) delete state.notes[note[1]];
+          } else if (action === "forget") {
+            state.overrides = { ...state.overrides };
+            delete state.overrides[value];
+          } else if (action === "finish") state.onboarded = true;
           else if (action === "key") state.connected = true;
           else if (action === "access") state.access = true;
           else
@@ -61,12 +91,14 @@ test("onboarding, shortcut, key status and settings", async ({
   await page.getByRole("switch", { name: /Floating/ }).click();
   await expect(page.getByRole("switch", { name: /Floating/ })).toBeChecked();
   await page.screenshot({ path: info.outputPath("settings.png") });
-  await expect(page.getByRole("button", { name: "New Prompt" })).toBeInViewport();
+  await expect(
+    page.getByRole("button", { name: "New Prompt" }),
+  ).toBeInViewport();
 });
 test("manual input, streaming, stale events, copy-only and dismiss", async ({
   page,
 }, info) => {
-  await page.setViewportSize({ width: 438, height: 316 });
+  await page.setViewportSize({ width: 438, height: 380 });
   await page.goto("/?popup");
   await expect(page.getByRole("button", { name: "Enhance" })).toBeDisabled();
   await page.locator("textarea").fill("fix login");
@@ -98,10 +130,36 @@ test("manual input, streaming, stale events, copy-only and dismiss", async ({
   await expect(page.getByText("Replace")).toBeVisible();
   await page.screenshot({ path: info.outputPath("popup.png") });
   await send("ready", 2, true);
-  await expect(page.getByText("Replace")).toHaveCount(0);
+  // No safe target: Copy stays as it was (the default button), and Replace is
+  // offered too, to keep editing the rewrite in the popup.
+  const replaceButton = page.getByRole("button", { name: "Replace" });
+  const copyButton = page.getByRole("button", { name: "Copy" });
+  await expect(replaceButton).toBeVisible();
+  await expect(copyButton).toHaveClass(/default/);
+  await expect(replaceButton).not.toHaveClass(/default/);
   await expect(page.getByText("Retry")).toHaveCount(0);
-  await page.getByRole("button", { name: "Copy" }).click();
+  await copyButton.click();
   await expect(page.getByText("Copied")).toBeVisible();
+  await replaceButton.click();
+  expect(
+    await page.evaluate(() => (window as any).commands.at(-1)),
+  ).toMatchObject({ id: 2, action: "swap" });
+  // The backend answers with a fresh manual prompt that carries the rewrite.
+  await page.evaluate(() =>
+    (window as any).rewrite({
+      payload: {
+        id: 3,
+        revision: 1,
+        phase: "input",
+        manual: true,
+        text: "Investigate why login is failing.",
+      },
+    }),
+  );
+  await expect(page.locator("textarea")).toHaveValue(
+    "Investigate why login is failing.",
+  );
+  await expect(page.getByRole("button", { name: "Enhance" })).toBeEnabled();
   await page.keyboard.press("Escape");
   expect(
     await page.evaluate(() => (window as any).commands.at(-1).action),
@@ -111,7 +169,7 @@ test("manual input, streaming, stale events, copy-only and dismiss", async ({
 test("retry, error recovery and replacement target the current request", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 438, height: 316 });
+  await page.setViewportSize({ width: 438, height: 380 });
   await page.goto("/?popup");
   await expect(page.locator("textarea")).toBeVisible();
   const change = (phase: string, id: number) =>
@@ -147,4 +205,504 @@ test("retry, error recovery and replacement target the current request", async (
     [2, "retry"],
     [3, "replace"],
   ]);
+});
+
+test("showing credits is a saved setting, off by default", async ({
+  page,
+}, info) => {
+  await page.goto("/");
+  await page.getByText("Add API key").click();
+  await page.getByText("Finish setup").click();
+  const value = page.getByLabel("Remaining credits", { exact: true });
+  const eye = page.getByRole("button", { name: /credits/ });
+  const calls = () => page.evaluate(() => (window as any).creditCalls);
+  const saved = () =>
+    page.evaluate(() =>
+      (window as any).configs
+        .filter((c: any) => c.action === "credits")
+        .map((c: any) => c.value),
+    );
+  const reopen = () =>
+    page.evaluate(() => (window as any).refresh({ payload: null }));
+
+  // Off by default: the balance is neither shown nor fetched.
+  await expect(value).toHaveText("••••••");
+  await expect(eye).toHaveAccessibleName("Show credits");
+  await expect(eye).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByText("$17.50")).toHaveCount(0);
+  expect(await calls()).toBe(0);
+  await expect(page.getByRole("button", { name: "New Prompt" })).toBeInViewport(
+    {
+      ratio: 1,
+    },
+  );
+  await page.screenshot({ path: info.outputPath("credits-masked.png") });
+
+  // The eye turns the setting on, saves it, and shows the balance.
+  await eye.click();
+  await expect(value).toHaveText("$17.50");
+  await expect(eye).toHaveAccessibleName("Hide credits");
+  await expect(eye).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    page.getByText("Your OpenRouter account balance."),
+  ).toBeVisible();
+  expect(await saved()).toEqual(["true"]);
+  await page.screenshot({ path: info.outputPath("credits-shown.png") });
+
+  // Reopening Settings keeps it shown, with a fresh balance.
+  await page.evaluate(() => {
+    (window as any).creditResult = { remaining: 4.2, scope: "key" };
+  });
+  await reopen();
+  await expect(value).toHaveText("$4.20");
+  await expect(eye).toHaveAccessibleName("Hide credits");
+  await expect(
+    page.getByText("Left on this key’s spending limit."),
+  ).toBeVisible();
+  expect(await calls()).toBe(2);
+
+  // If a lookup fails when Settings opens, the error shows, the balance is
+  // masked, and the saved choice stays on.
+  await page.evaluate(() => {
+    (window as any).creditResult = new Error("Cannot reach OpenRouter.");
+  });
+  await reopen();
+  await expect(page.getByRole("alert")).toContainText(
+    "Cannot reach OpenRouter.",
+  );
+  await expect(value).toHaveText("••••••");
+  await expect(eye).toHaveAccessibleName("Hide credits");
+  expect(await saved()).toEqual(["true"]);
+
+  // The eye turns it off again: saved, masked, and gone from the page.
+  await page.evaluate(() => {
+    (window as any).creditResult = { remaining: 17.5, scope: "account" };
+  });
+  await eye.click();
+  await expect(value).toHaveText("••••••");
+  await expect(eye).toHaveAccessibleName("Show credits");
+  expect(await saved()).toEqual(["true", "false"]);
+  expect(await page.content()).not.toContain("17.50");
+  expect(await page.content()).not.toContain("4.20");
+
+  // While off, reopening Settings fetches nothing.
+  const before = await calls();
+  await reopen();
+  await expect(value).toHaveText("••••••");
+  expect(await calls()).toBe(before);
+
+  // A reveal that fails shows the error and turns the setting back off.
+  await page.evaluate(() => {
+    (window as any).creditResult = new Error("Cannot reach OpenRouter.");
+  });
+  await eye.click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Cannot reach OpenRouter.",
+  );
+  await expect(value).toHaveText("••••••");
+  await expect(eye).toHaveAccessibleName("Show credits");
+  expect(await saved()).toEqual(["true", "false", "true", "false"]);
+});
+
+// Sends a popup view the way the backend's "rewrite" event does.
+const emit = (page: any, view: Record<string, unknown>) =>
+  page.evaluate(
+    (payload: unknown) => (window as any).rewrite({ payload }),
+    view,
+  );
+const acts = (page: any) =>
+  page.evaluate(() =>
+    (window as any).commands.filter((a: any) => a.action !== "check"),
+  );
+const ready = {
+  id: 1,
+  revision: 1,
+  phase: "ready",
+  replace: true,
+  original: "fix login bug",
+  text: "Fix the login bug and verify it.",
+  profile: "coding",
+  mode: "clarify",
+  app: "Cursor",
+  gaps: [],
+  clarifications: [],
+};
+
+test("mode control and destination menu send act requests", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+
+  // An older payload without the new fields falls back to General / Clarify.
+  const destination = page.getByRole("button", { name: /^Destination/ });
+  await expect(destination).toHaveText(/General/);
+  const mode = (name: string) =>
+    page.getByRole("group", { name: "Mode" }).getByRole("button", { name });
+  await expect(mode("Clarify")).toHaveAttribute("aria-pressed", "true");
+
+  // Clicking the current mode does nothing; another mode is sent.
+  await page.locator("textarea").fill("add dark mode");
+  await mode("Clarify").click();
+  await mode("Spec").click();
+  expect(await acts(page)).toEqual([{ id: 1, action: "mode", value: "spec" }]);
+  await expect(page.locator("textarea")).toBeFocused();
+
+  // The backend publishes the new mode and the captured app's destination.
+  await emit(page, {
+    id: 1,
+    revision: 1,
+    phase: "input",
+    manual: true,
+    mode: "spec",
+    profile: "coding",
+    app: "Cursor",
+  });
+  await expect(mode("Spec")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("textarea")).toHaveValue("add dark mode");
+  await expect(destination).toHaveAccessibleName(
+    "Destination: Coding agent · Cursor",
+  );
+  await page.screenshot({ path: info.outputPath("popup-controls.png") });
+
+  // ⌘2 picks Clarify.
+  await page.keyboard.press("Meta+2");
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "mode",
+    value: "clarify",
+  });
+
+  // The destination menu sends act("profile"); Escape closes only the menu.
+  await destination.click();
+  const menu = page.getByRole("menu", { name: "Destination" });
+  await expect(menu).toBeVisible();
+  await expect(
+    menu.getByRole("menuitemradio", { name: "Coding agent" }),
+  ).toHaveAttribute("aria-checked", "true");
+  await page.screenshot({ path: info.outputPath("popup-destination.png") });
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  expect((await acts(page)).map((a: any) => a.action)).not.toContain("dismiss");
+  await destination.click();
+  await menu.getByRole("menuitemradio", { name: "Person" }).click();
+  await expect(menu).toHaveCount(0);
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "profile",
+    value: "human",
+  });
+});
+
+test("a crowded popup keeps the rewrite, questions and answers apart", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  // The content that overlapped in the packaged app.
+  await emit(page, {
+    ...ready,
+    profile: "general",
+    app: "",
+    original: "write something for the launch",
+    text: "Write something for the launch of our new product. Draft a concise launch announcement with a headline, a short body that explains what the product is, who it is for, and why it matters, and a clear call to action. Keep the tone confident and suitable for an external launch audience, and make it easy to adapt across launch channels. Make sure a reader can tell what to do next.",
+    gaps: [
+      { label: "Product name", options: ["exact launch name", "working name"] },
+      {
+        label: "Target audience",
+        options: ["new customers", "existing customers", "partners"],
+      },
+      {
+        label: "Preferred channel or format",
+        options: [
+          "announcement post",
+          "email",
+          "social media",
+          "press release",
+        ],
+      },
+    ],
+    clarifications: [{ label: "What is launching", answer: "new product" }],
+  });
+  await expect(page.getByRole("group", { name: "Product name" })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("popup-crowded.png") });
+  const box = async (selector: string) =>
+    (await page.locator(selector).boundingBox())!;
+  const output = await box(".output");
+  const extras = await box(".extras");
+  const pills = await box(".pills");
+  const gaps = await box(".gaps");
+  const footer = await box("footer");
+  // The rewrite, then one panel for answers and questions, then the buttons.
+  expect(output.y + output.height).toBeLessThanOrEqual(extras.y + 0.5);
+  expect(extras.y + extras.height).toBeLessThanOrEqual(footer.y + 0.5);
+  // Inside the panel, applied answers come first and never touch the questions.
+  expect(pills.y + pills.height).toBeLessThanOrEqual(gaps.y + 0.5);
+  // The panel scrolls rather than squeezing its rows.
+  const scrolls = await page
+    .locator(".extras")
+    .evaluate((el) => el.scrollHeight > el.clientHeight);
+  expect(scrolls).toBe(true);
+  // The rewrite keeps room for at least three lines.
+  expect(output.height).toBeGreaterThanOrEqual(60);
+  // Question rows never spill into each other: every chip stays inside its row,
+  // and rows don't overlap. The questions area scrolls instead.
+  const rows = await page.locator(".gap").evaluateAll((els) =>
+    els.map((row) => {
+      const r = row.getBoundingClientRect();
+      const kids = [...row.children].map((c) => c.getBoundingClientRect());
+      return {
+        top: r.top,
+        bottom: r.bottom,
+        spill: kids.some(
+          (k) => k.bottom > r.bottom + 0.5 || k.top < r.top - 0.5,
+        ),
+      };
+    }),
+  );
+  expect(rows.length).toBe(3);
+  for (const [i, row] of rows.entries()) {
+    expect(row.spill, `row ${i} spills`).toBe(false);
+    if (i > 0) expect(row.top).toBeGreaterThanOrEqual(rows[i - 1].bottom - 0.5);
+  }
+  // The last question can be scrolled into view and clicked.
+  const last = page.getByRole("button", { name: "press release" });
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport();
+});
+
+test("gap chips and Other… send clarifications", async ({ page }, info) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    ...ready,
+    gaps: [
+      { label: "Audience", options: ["developers", "customers"] },
+      { label: "Output", options: ["bullet list", "email draft"] },
+    ],
+    clarifications: [{ label: "Channel", answer: "email" }],
+  });
+  const audience = page.getByRole("group", { name: "Audience" });
+  await expect(audience).toBeVisible();
+  await expect(
+    page.getByRole("list", { name: "Applied answers" }).getByRole("listitem"),
+  ).toHaveText(["Channel: email"]);
+  await page.screenshot({ path: info.outputPath("popup-gaps.png") });
+
+  await audience.getByRole("button", { name: "customers" }).click();
+  let last = (await acts(page)).at(-1);
+  expect(last.action).toBe("clarify");
+  expect(JSON.parse(last.value)).toEqual({
+    label: "Audience",
+    answer: "customers",
+  });
+
+  // Other… opens an inline field; Escape closes it without dismissing.
+  await audience.getByRole("button", { name: /Other/ }).click();
+  const other = page.getByLabel("Other answer for Audience", { exact: true });
+  await expect(other).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(other).toHaveCount(0);
+  expect((await acts(page)).map((a: any) => a.action)).not.toContain("dismiss");
+
+  await audience.getByRole("button", { name: /Other/ }).click();
+  await other.fill("  board members  ");
+  await other.press("Enter");
+  last = (await acts(page)).at(-1);
+  expect(last.action).toBe("clarify");
+  expect(JSON.parse(last.value)).toEqual({
+    label: "Audience",
+    answer: "board members",
+  });
+  await expect(other).toHaveCount(0);
+
+  // Gaps only show on a finished rewrite.
+  await emit(page, { ...ready, revision: 2, phase: "streaming", gaps: [] });
+  await expect(audience).toHaveCount(0);
+});
+
+test("show changes renders a word diff and remembers the choice", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, ready);
+  const toggle = page.getByRole("button", { name: "Show changes" });
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".output ins, .output del")).toHaveCount(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".output del")).toHaveText(["fix"]);
+  await expect(page.locator(".output ins")).toHaveText([
+    "Fix the",
+    "and verify it.",
+  ]);
+  await expect(page.locator(".output")).toHaveText(
+    "fix Fix the login bug and verify it.",
+  );
+  expect(
+    await page.evaluate(() => localStorage.getItem("spellcraft.diff")),
+  ).toBe("true");
+  await page.screenshot({ path: info.outputPath("popup-diff.png") });
+
+  // The choice survives reopening the popup.
+  await page.reload();
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, ready);
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".output ins")).toHaveCount(2);
+
+  // Very long texts are shown plain.
+  const long = Array.from({ length: 1600 }, (_, i) => "word" + i).join(" ");
+  await emit(page, {
+    ...ready,
+    revision: 2,
+    original: long,
+    text: long + " end",
+  });
+  await expect(page.locator(".output")).toContainText("word1599 end");
+  await expect(page.locator(".output ins, .output del")).toHaveCount(0);
+
+  await emit(page, { ...ready, revision: 3 });
+  await toggle.click();
+  await expect(page.locator(".output ins, .output del")).toHaveCount(0);
+  expect(
+    await page.evaluate(() => localStorage.getItem("spellcraft.diff")),
+  ).toBe("false");
+});
+
+test("input lint suggests Spec mode for short or vague drafts", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  const tip = page.getByText("Short or vague prompts work better");
+  await expect(page.locator("textarea")).toBeVisible();
+  await expect(tip).toHaveCount(0);
+  await page.locator("textarea").fill("fix it");
+  await expect(tip).toBeVisible();
+  await page
+    .locator("textarea")
+    .fill(
+      "Write a welcome email for new customers that explains billing and links to the help center.",
+    );
+  await expect(tip).toHaveCount(0);
+  await page.waitForTimeout(600);
+  await expect(tip).toHaveCount(0);
+  await page.locator("textarea").fill("Please do this for the whole team");
+  await expect(tip).toBeVisible();
+  // Nothing is sent while linting.
+  expect(await acts(page)).toEqual([]);
+});
+
+test("spellbook, clarifying questions and app destinations", async ({
+  page,
+}, info) => {
+  await page.goto("/");
+  await page.getByText("Add API key").click();
+  await page.getByText("Finish setup").click();
+  const configs = () => page.evaluate(() => (window as any).configs);
+
+  const gaps = page.getByRole("switch", { name: "Clarifying questions" });
+  await expect(gaps).toBeChecked();
+  await gaps.click();
+  await expect(gaps).not.toBeChecked();
+  expect((await configs()).at(-1)).toEqual({ action: "gaps", value: "false" });
+
+  // Notes save when the field loses focus.
+  const coding = page.getByLabel("Coding agent", { exact: true });
+  await coding.fill("Rust and React");
+  await expect(page.getByText("14/600")).toBeVisible();
+  expect((await configs()).at(-1).action).toBe("gaps");
+  await coding.blur();
+  expect((await configs()).at(-1)).toEqual({
+    action: "note.coding",
+    value: "Rust and React",
+  });
+  const all = page.getByLabel("All destinations", { exact: true });
+  await all.fill("I prefer concise answers.");
+  await all.blur();
+  expect((await configs()).at(-1)).toEqual({
+    action: "spellbook",
+    value: "I prefer concise answers.",
+  });
+  // Blurring an unchanged note sends nothing.
+  const count = (await configs()).length;
+  await all.focus();
+  await all.blur();
+  expect(await configs()).toHaveLength(count);
+
+  // Over the limit, the counter turns red and the backend error is shown.
+  await coding.fill("x".repeat(601));
+  await expect(page.getByText("601/600")).toHaveClass(/danger/);
+  await expect(coding).toHaveAttribute("aria-invalid", "true");
+  await coding.blur();
+  await expect(page.getByRole("alert")).toContainText(
+    "Keep notes under 600 characters.",
+  );
+  await expect(coding).toHaveValue("x".repeat(601));
+  await coding.fill("x".repeat(600));
+  await expect(page.getByText("600/600")).not.toHaveClass(/danger/);
+  await coding.blur();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.screenshot({
+    path: info.outputPath("spellbook.png"),
+    fullPage: true,
+  });
+
+  // App destinations come from overrides; Forget removes one.
+  const heading = page.getByRole("heading", { name: "App destinations" });
+  await expect(heading).toBeVisible();
+  await page.getByRole("button", { name: "Forget Cursor" }).click();
+  expect((await configs()).at(-1)).toEqual({
+    action: "forget",
+    value: "com.todesktop.cursor",
+  });
+  await expect(page.getByRole("button", { name: "Forget Cursor" })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Forget Slack" }).click();
+  await expect(heading).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "New Prompt" })).toBeInViewport(
+    {
+      ratio: 1,
+    },
+  );
+});
+
+test("a replace that did not happen says so and keeps Copy", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await page.evaluate(() =>
+    (window as any).rewrite({
+      payload: {
+        id: 4,
+        revision: 3,
+        phase: "ready",
+        lost: true,
+        replace: false,
+        text: "Investigate why login is failing.",
+        error:
+          "Couldn’t replace the text in the app. Copy the rewrite instead.",
+      },
+    }),
+  );
+  await expect(page.getByRole("status")).toHaveText(
+    "Couldn’t replace the text in the app. Copy the rewrite instead.",
+  );
+  await expect(page.getByText("The selection changed")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Copy" })).toHaveClass(
+    /default/,
+  );
+  await expect(
+    page.getByText("Investigate why login is failing."),
+  ).toBeVisible();
 });
