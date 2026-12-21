@@ -4,78 +4,310 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 06:17 UTC to catch dependency and advisory drift.
+    - cron: "17 6 * * 1"
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  macos:
-    name: macOS (app, core, evals, Windows cross-check)
-    runs-on: macos-latest
+  hygiene-and-lint:
+    name: Hygiene & Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          components: clippy, rustfmt
-          targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            src-tauri -> target
-            core -> target
-            evals -> target
-      - run: npm ci
-      - name: Type-check and build the UI
-        run: npm run build
-      - name: Check UI formatting
-        run: npx prettier --check "src/**/*.{ts,tsx,css}" tests
-      - run: npx playwright install chromium --only-shell
-      - name: UI tests
-        run: npm test
-      - name: Check Rust formatting
+          toolchain: 1.100.1
+          components: rustfmt
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Check UI formatting (Prettier)
+        run: npm exec --no -- prettier --check "src/**/*.{ts,tsx,css}" tests
+
+      - name: Check Rust formatting across all crates
         run: |
           cargo fmt --check --manifest-path core/Cargo.toml
           cargo fmt --check --manifest-path src-tauri/Cargo.toml
-      - name: Core tests (prompt and stream rules)
-        run: cargo test --manifest-path core/Cargo.toml --all-features
-      - name: App tests (includes the TypeScript bindings check)
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-      - name: Clippy (macOS)
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - name: Clippy (Windows target, checked from macOS)
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-      - name: Eval harness tests and clippy
-        run: |
-          cargo test --manifest-path evals/Cargo.toml
-          cargo clippy --manifest-path evals/Cargo.toml --all-targets -- -D warnings
-      - name: Eval dry run (no network, no cost)
-        run: npm run eval -- --dry-run
+          cargo fmt --check --manifest-path evals/Cargo.toml
 
-  windows:
-    name: Windows (app tests against real Win32 edit controls)
-    runs-on: windows-latest
+      - name: Lint scripts (Node, bash, shellcheck)
+        run: |
+          set -euo pipefail
+          for script in scripts/*.mjs; do
+            node --check "$script"
+          done
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
+
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: |
+          set -euo pipefail
+          version="1.7.12"
+          sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          tarball="actionlint_${version}_linux_amd64.tar.gz"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${version}/${tarball}" -o "${tmpdir}/${tarball}"
+          echo "${sha256}  ${tmpdir}/${tarball}" | sha256sum -c -
+          tar -xzf "${tmpdir}/${tarball}" -C "$tmpdir" actionlint
+          "${tmpdir}/actionlint"
+
+      - name: Install zizmor
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: zizmor
+
+      - name: Audit GitHub Actions workflows (zizmor)
+        run: zizmor --offline .github/workflows
+
+  frontend:
+    name: Frontend (Build & Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Type-check and build UI
+        run: npm run build
+
+      - name: Install Playwright Chromium
+        run: npm exec --no -- playwright install --with-deps chromium --only-shell
+
+      - name: Run Playwright UI tests
+        run: npm test
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: playwright-test-results
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  rust-core-and-evals:
+    name: Rust (core & evals)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            core -> target
+            evals -> target
+
+      - name: Core clippy
+        run: cargo clippy --locked --manifest-path core/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Core tests
+        run: cargo test --locked --manifest-path core/Cargo.toml --all-features
+
+      - name: Evals clippy
+        run: cargo clippy --locked --manifest-path evals/Cargo.toml --all-targets -- -D warnings
+
+      - name: Evals tests
+        run: cargo test --locked --manifest-path evals/Cargo.toml
+
+      - name: Evals dry run (offline, zero cost)
+        run: cargo run --locked --manifest-path evals/Cargo.toml -- --dry-run
+
+  security:
+    name: Security & Audits
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust lockfiles (RustSec)
+        run: |
+          cargo audit -f core/Cargo.lock
+          cargo audit -f src-tauri/Cargo.lock
+          cargo audit -f evals/Cargo.lock
+
+      - name: Scan repository for secrets (gitleaks)
+        run: |
+          set -euo pipefail
+          version="8.30.1"
+          sha256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          tarball="gitleaks_${version}_linux_x64.tar.gz"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${tarball}" -o "${tmpdir}/${tarball}"
+          echo "${sha256}  ${tmpdir}/${tarball}" | sha256sum -c -
+          tar -xzf "${tmpdir}/${tarball}" -C "$tmpdir" gitleaks
+          "${tmpdir}/gitleaks" git --redact --no-banner
+
+  tauri-macos:
+    name: Tauri (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
-      - run: npm ci
-      # The app embeds the built UI at compile time.
-      - run: npm run build
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build UI (embedded by Tauri)
+        run: npm run build
+
+      - name: App clippy (macOS)
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: App tests (macOS, including TS bindings check)
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  tauri-windows:
+    name: Tauri (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build UI (embedded by Tauri)
+        run: npm run build
+
+      - name: App clippy (Windows)
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: App tests (Windows, including Win32 edit controls)
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    if: always()
+    needs:
+      - hygiene-and-lint
+      - frontend
+      - rust-core-and-evals
+      - security
+      - tauri-macos
+      - tauri-windows
+    steps:
+      - name: Verify all required jobs succeeded
+        env:
+          RES_HYGIENE: ${{ needs.hygiene-and-lint.result }}
+          RES_FRONTEND: ${{ needs.frontend.result }}
+          RES_RUST_CORE_EVALS: ${{ needs.rust-core-and-evals.result }}
+          RES_SECURITY: ${{ needs.security.result }}
+          RES_TAURI_MACOS: ${{ needs.tauri-macos.result }}
+          RES_TAURI_WINDOWS: ${{ needs.tauri-windows.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          check() {
+            local name="$1"
+            local result="$2"
+            echo "${name}: ${result}"
+            if [ "$result" != "success" ]; then
+              failed=1
+            fi
+          }
+          check "hygiene-and-lint" "$RES_HYGIENE"
+          check "frontend" "$RES_FRONTEND"
+          check "rust-core-and-evals" "$RES_RUST_CORE_EVALS"
+          check "security" "$RES_SECURITY"
+          check "tauri-macos" "$RES_TAURI_MACOS"
+          check "tauri-windows" "$RES_TAURI_WINDOWS"
+          exit "$failed"

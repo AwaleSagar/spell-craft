@@ -26,14 +26,26 @@ pub fn tokens(chars: usize) -> f64 {
 
 pub fn find_pricing(models: &Value, id: &str) -> Option<Pricing> {
     let m = models["data"].as_array()?.iter().find(|m| m["id"] == id)?;
-    let num = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64());
-    let p = Pricing { prompt: num(&m["pricing"]["prompt"])?, completion: num(&m["pricing"]["completion"])? };
+    let num = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| v.as_f64())
+    };
+    let p = Pricing {
+        prompt: num(&m["pricing"]["prompt"])?,
+        completion: num(&m["pricing"]["completion"])?,
+    };
     (p.prompt >= 0.0 && p.completion >= 0.0).then_some(p)
 }
 
 /// Estimated cost of one case: the rewrite request plus a judge request.
 /// `rewrite_chars` is the rewrite prompt size, `judge_chars` the judge prompt size without the rewrite.
-pub fn estimate_case(rewrite: Option<Pricing>, judge: Option<Pricing>, rewrite_chars: usize, judge_chars: usize) -> f64 {
+pub fn estimate_case(
+    rewrite: Option<Pricing>,
+    judge: Option<Pricing>,
+    rewrite_chars: usize,
+    judge_chars: usize,
+) -> f64 {
     match (rewrite, judge) {
         (Some(r), Some(j)) => {
             tokens(rewrite_chars) * r.prompt
@@ -56,7 +68,12 @@ pub struct Budget {
 
 impl Budget {
     pub fn new(limit: f64) -> Self {
-        Budget { limit, spent: 0.0, reserved: 0.0, factor: None }
+        Budget {
+            limit,
+            spent: 0.0,
+            reserved: 0.0,
+            factor: None,
+        }
     }
 
     /// The amount to hold for a case with this raw estimate.
@@ -103,7 +120,10 @@ mod tests {
         let mut b = Budget::new(0.10);
         let h1 = b.try_reserve(0.04).unwrap();
         let h2 = b.try_reserve(0.04).unwrap();
-        assert!(b.try_reserve(0.04).is_none(), "0.12 reserved would exceed 0.10");
+        assert!(
+            b.try_reserve(0.04).is_none(),
+            "0.12 reserved would exceed 0.10"
+        );
         b.settle(h1, 0.04, Some(0.01));
         // The worst ratio so far is 0.25, so the next case holds 0.01.
         let h3 = b.try_reserve(0.04).unwrap();
@@ -113,7 +133,11 @@ mod tests {
         // Missing cost charges the held amount.
         assert!((b.spent - 0.04).abs() < 1e-12);
         // Worst ratio is now 0.5: each case holds 0.02, three fit in the remaining 0.06.
-        assert!(b.try_reserve(0.04).is_some() && b.try_reserve(0.04).is_some() && b.try_reserve(0.04).is_some());
+        assert!(
+            b.try_reserve(0.04).is_some()
+                && b.try_reserve(0.04).is_some()
+                && b.try_reserve(0.04).is_some()
+        );
         assert!(b.try_reserve(0.04).is_none());
     }
 
@@ -121,7 +145,11 @@ mod tests {
     fn a_zero_budget_runs_nothing_and_exact_fits_run() {
         assert!(Budget::new(0.0).try_reserve(0.001).is_none());
         let mut b = Budget::new(0.3);
-        assert!(b.try_reserve(0.1).is_some() && b.try_reserve(0.1).is_some() && b.try_reserve(0.1).is_some());
+        assert!(
+            b.try_reserve(0.1).is_some()
+                && b.try_reserve(0.1).is_some()
+                && b.try_reserve(0.1).is_some()
+        );
         assert!(b.try_reserve(0.0001).is_none());
     }
 
@@ -139,7 +167,13 @@ mod tests {
     #[test]
     fn pricing_comes_from_the_model_list() {
         let models = json!({"data":[{"id":"a/b","pricing":{"prompt":"0.000001","completion":"0.000002"}},{"id":"c/d","pricing":{}}]});
-        assert_eq!(find_pricing(&models, "a/b"), Some(Pricing { prompt: 1e-6, completion: 2e-6 }));
+        assert_eq!(
+            find_pricing(&models, "a/b"),
+            Some(Pricing {
+                prompt: 1e-6,
+                completion: 2e-6
+            })
+        );
         assert_eq!(find_pricing(&models, "c/d"), None);
         assert_eq!(find_pricing(&models, "x"), None);
         let p = find_pricing(&models, "a/b");

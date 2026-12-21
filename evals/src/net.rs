@@ -29,7 +29,10 @@ pub struct CallError {
 
 impl CallError {
     pub fn new(message: impl Into<String>) -> Self {
-        CallError { message: message.into(), cost: None }
+        CallError {
+            message: message.into(),
+            cost: None,
+        }
     }
 }
 
@@ -69,12 +72,18 @@ impl Backend for OpenRouter {
         if !status.is_success() {
             let detail = response.text().unwrap_or_default();
             let detail: String = detail.chars().take(300).collect();
-            return Err(CallError::new(format!("HTTP {}: {}", status.as_u16(), detail.trim())));
+            return Err(CallError::new(format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                detail.trim()
+            )));
         }
         if body["stream"] == true {
             parse_stream(BufReader::new(response), start)
         } else {
-            let text = response.text().map_err(|e| CallError::new(format!("read failed: {}", without_url(&e))))?;
+            let text = response
+                .text()
+                .map_err(|e| CallError::new(format!("read failed: {}", without_url(&e))))?;
             let mut c = parse_json(&text)?;
             c.latency_ms = start.elapsed().as_millis() as u64;
             Ok(c)
@@ -92,8 +101,18 @@ fn without_url(e: &reqwest::Error) -> String {
 
 /// Public model list (no key) for prices. None on any failure.
 pub fn fetch_models() -> Option<Value> {
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build().ok()?;
-    client.get(MODELS_URL).send().ok()?.error_for_status().ok()?.json().ok()
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .ok()?;
+    client
+        .get(MODELS_URL)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .ok()
 }
 
 fn cost_of(event: &Value) -> Option<f64> {
@@ -106,7 +125,10 @@ pub fn parse_stream(reader: impl BufRead, start: Instant) -> Result<Completion, 
     let mut stream = Stream::default();
     let mut first_token_ms = None;
     let mut done = false;
-    let fail = |s: &Stream, message: String| CallError { message, cost: s.cost };
+    let fail = |s: &Stream, message: String| CallError {
+        message,
+        cost: s.cost,
+    };
     for line in reader.split(b'\n') {
         let mut line = line.map_err(|e| fail(&stream, format!("connection interrupted: {e}")))?;
         line.push(b'\n');
@@ -120,8 +142,16 @@ pub fn parse_stream(reader: impl BufRead, start: Instant) -> Result<Completion, 
         }
     }
     let latency_ms = start.elapsed().as_millis() as u64;
-    stream.finish(done).map_err(|e| fail(&stream, describe(e)))?;
-    Ok(Completion { text: stream.text, cost: stream.cost, latency_ms, first_token_ms, provider: stream.provider })
+    stream
+        .finish(done)
+        .map_err(|e| fail(&stream, describe(e)))?;
+    Ok(Completion {
+        text: stream.text,
+        cost: stream.cost,
+        latency_ms,
+        first_token_ms,
+        provider: stream.provider,
+    })
 }
 
 fn describe(e: StreamError) -> String {
@@ -138,16 +168,35 @@ fn describe(e: StreamError) -> String {
 
 /// Reads a non-streamed chat-completions response.
 pub fn parse_json(body: &str) -> Result<Completion, CallError> {
-    let v: Value = serde_json::from_str(body).map_err(|_| CallError::new("response is not JSON"))?;
+    let v: Value =
+        serde_json::from_str(body).map_err(|_| CallError::new("response is not JSON"))?;
     let cost = cost_of(&v);
     if !v["error"].is_null() {
-        return Err(CallError { message: format!("provider error: {}", v["error"]["message"].as_str().unwrap_or("unknown")), cost });
+        return Err(CallError {
+            message: format!(
+                "provider error: {}",
+                v["error"]["message"].as_str().unwrap_or("unknown")
+            ),
+            cost,
+        });
     }
-    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_owned();
+    let text = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
     if text.trim().is_empty() {
-        return Err(CallError { message: "empty reply".into(), cost });
+        return Err(CallError {
+            message: "empty reply".into(),
+            cost,
+        });
     }
-    Ok(Completion { text, cost, latency_ms: 0, first_token_ms: None, provider: v["provider"].as_str().map(str::to_owned) })
+    Ok(Completion {
+        text,
+        cost,
+        latency_ms: 0,
+        first_token_ms: None,
+        provider: v["provider"].as_str().map(str::to_owned),
+    })
 }
 
 #[cfg(test)]
@@ -170,20 +219,45 @@ mod tests {
 
     #[test]
     fn stream_failures_match_the_app() {
-        assert!(stream("data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"length\"}]}\n").unwrap_err().message.contains("length"));
-        assert!(stream("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n").unwrap_err().message.contains("interrupted"));
-        assert!(stream("data: [DONE]\n").unwrap_err().message.contains("no text"));
-        let e = stream("data: {\"usage\":{\"cost\":0.1},\"error\":{\"message\":\"boom\"}}\n").unwrap_err();
-        assert_eq!((e.message.as_str(), e.cost), ("provider error: boom", Some(0.1)));
+        assert!(stream(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"length\"}]}\n"
+        )
+        .unwrap_err()
+        .message
+        .contains("length"));
+        assert!(
+            stream("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n")
+                .unwrap_err()
+                .message
+                .contains("interrupted")
+        );
+        assert!(stream("data: [DONE]\n")
+            .unwrap_err()
+            .message
+            .contains("no text"));
+        let e = stream("data: {\"usage\":{\"cost\":0.1},\"error\":{\"message\":\"boom\"}}\n")
+            .unwrap_err();
+        assert_eq!(
+            (e.message.as_str(), e.cost),
+            ("provider error: boom", Some(0.1))
+        );
         // Ends with a stop reason but no [DONE]: still complete.
         assert_eq!(stream("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n").unwrap().text, "ok");
     }
 
     #[test]
     fn json_replies_are_parsed() {
-        let c = parse_json(r#"{"choices":[{"message":{"content":"{\"score\":2}"}}],"usage":{"cost":0.003}}"#).unwrap();
+        let c = parse_json(
+            r#"{"choices":[{"message":{"content":"{\"score\":2}"}}],"usage":{"cost":0.003}}"#,
+        )
+        .unwrap();
         assert_eq!((c.text.as_str(), c.cost), ("{\"score\":2}", Some(0.003)));
-        assert_eq!(parse_json(r#"{"choices":[{"message":{"content":""}}],"usage":{"cost":0.001}}"#).unwrap_err().cost, Some(0.001));
+        assert_eq!(
+            parse_json(r#"{"choices":[{"message":{"content":""}}],"usage":{"cost":0.001}}"#)
+                .unwrap_err()
+                .cost,
+            Some(0.001)
+        );
         assert!(parse_json("nope").is_err());
     }
 }

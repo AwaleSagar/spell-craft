@@ -1,5 +1,5 @@
 #!/bin/bash
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 target=x86_64-pc-windows-gnu
@@ -10,14 +10,15 @@ for tool in cargo rustup x86_64-w64-mingw32-gcc x86_64-w64-mingw32-windres maken
     exit 1
   fi
 done
-if ! rustup target list --installed | grep -qx "$target"; then
+installed_targets=$(rustup target list --installed)
+if ! grep -qx "$target" <<< "$installed_targets"; then
   echo "Run rustup target add $target first." >&2
   exit 1
 fi
 
 # Pass an absolute path since NSIS runs the uninstaller hook in its build folder.
 config=$(node -p 'JSON.stringify({bundle:{windows:{signCommand:{cmd:"node",args:[require("path").resolve("scripts/sign-windows.mjs"),"%1"]}}}})')
-npm run tauri -- build --target "$target" --bundles nsis --config "$config"
+npm run tauri -- build --target "$target" --bundles nsis --config "$config" -- --locked
 out="src-tauri/target/$target/release"
 test -s "$out/WebView2Loader.dll"
 version=$(node -p "require('./src-tauri/tauri.conf.json').version")

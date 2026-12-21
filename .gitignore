@@ -3,6 +3,10 @@
 .env.*
 !.env.example
 *.local
+*.pfx
+*.p12
+*.pem
+*.key
 
 # Frontend and Tauri build output
 node_modules/

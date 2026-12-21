@@ -52,7 +52,10 @@ pub struct Summary {
 }
 
 fn name<T: Serialize>(v: &T) -> String {
-    serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 pub fn median(mut v: Vec<u64>) -> Option<u64> {
@@ -61,11 +64,18 @@ pub fn median(mut v: Vec<u64>) -> Option<u64> {
     }
     v.sort_unstable();
     let n = v.len();
-    Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2 })
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2
+    })
 }
 
 pub fn summarize(results: &[CaseResult]) -> Summary {
-    let mut s = Summary { flags: FLAGS.iter().map(|f| (f.to_string(), 0)).collect(), ..Default::default() };
+    let mut s = Summary {
+        flags: FLAGS.iter().map(|f| (f.to_string(), 0)).collect(),
+        ..Default::default()
+    };
     for r in results {
         match r.status {
             Status::Skipped => {
@@ -89,7 +99,11 @@ pub fn summarize(results: &[CaseResult]) -> Summary {
         s.judge_cost += r.judge_cost.unwrap_or(0.0);
     }
     s.cost = s.rewrite_cost + s.judge_cost;
-    let ok = || results.iter().filter(|r| matches!(r.status, Status::Ok | Status::Unjudged));
+    let ok = || {
+        results
+            .iter()
+            .filter(|r| matches!(r.status, Status::Ok | Status::Unjudged))
+    };
     s.median_latency_ms = median(ok().filter_map(|r| r.latency_ms).collect());
     s.median_first_token_ms = median(ok().filter_map(|r| r.first_token_ms).collect());
     s
@@ -127,7 +141,11 @@ pub fn markdown(run: &Run) -> String {
     let s = &run.summary;
     let mut o = String::new();
     let _ = writeln!(o, "# Spellcraft eval · {}\n", run.created);
-    let _ = writeln!(o, "Rewrite model `{}` · judge `{}` · prompt `{}`\n", run.rewrite_model, run.judge_model, run.prompt_fingerprint);
+    let _ = writeln!(
+        o,
+        "Rewrite model `{}` · judge `{}` · prompt `{}`\n",
+        run.rewrite_model, run.judge_model, run.prompt_fingerprint
+    );
     let _ = writeln!(
         o,
         "**Score {}/{} ({})** over {} scored cases · {} errors · {} unjudged · {} skipped (budget) · {} with check failures\n",
@@ -141,7 +159,14 @@ pub fn markdown(run: &Run) -> String {
     for (title, groups) in [("Profile", &s.by_profile), ("Mode", &s.by_mode)] {
         let _ = writeln!(o, "| {title} | Cases | Score | % |\n|---|---:|---:|---:|");
         for (k, g) in groups {
-            let _ = writeln!(o, "| {k} | {} | {}/{} | {} |", g.cases, g.score, g.max, pct(g));
+            let _ = writeln!(
+                o,
+                "| {k} | {} | {}/{} | {} |",
+                g.cases,
+                g.score,
+                g.max,
+                pct(g)
+            );
         }
         o.push('\n');
     }
@@ -150,14 +175,28 @@ pub fn markdown(run: &Run) -> String {
         let _ = writeln!(o, "| {f} | {n} |");
     }
     o.push('\n');
-    let weak: Vec<&CaseResult> = run.results.iter().filter(|r| r.score.is_some_and(|s| s < 2) || r.status == Status::Unjudged || !r.checks.is_empty()).collect();
+    let weak: Vec<&CaseResult> = run
+        .results
+        .iter()
+        .filter(|r| {
+            r.score.is_some_and(|s| s < 2) || r.status == Status::Unjudged || !r.checks.is_empty()
+        })
+        .collect();
     if !weak.is_empty() {
         let _ = writeln!(o, "## Cases to look at\n\n| Case | Score | Flags | Checks | Reason |\n|---|---:|---|---|---|");
         for r in weak {
             let score = r.score.map_or("–".into(), |s| s.to_string());
             let flags = r.flags.iter().cloned().collect::<Vec<_>>().join(", ");
             let reason = r.error.as_deref().unwrap_or(&r.reason);
-            let _ = writeln!(o, "| {} | {} | {} | {} | {} |", r.id, score, flags, cell(&r.checks.join("; ")), cell(reason));
+            let _ = writeln!(
+                o,
+                "| {} | {} | {} | {} | {} |",
+                r.id,
+                score,
+                flags,
+                cell(&r.checks.join("; ")),
+                cell(reason)
+            );
         }
         o.push('\n');
     }
@@ -179,7 +218,8 @@ impl CaseDelta {
     }
     /// A lower score, or a new failure flag on a case that was scored both times.
     pub fn is_regression(&self) -> bool {
-        self.delta().is_some_and(|d| d < 0) || (self.delta().is_some() && !self.new_flags.is_empty())
+        self.delta().is_some_and(|d| d < 0)
+            || (self.delta().is_some() && !self.new_flags.is_empty())
     }
 }
 
@@ -205,11 +245,29 @@ impl Diff {
 }
 
 pub fn diff(baseline: &Run, current: &Run) -> Diff {
-    let old: BTreeMap<&str, &CaseResult> = baseline.results.iter().filter(|r| r.status != Status::Skipped).map(|r| (r.id.as_str(), r)).collect();
-    let new_ids: BTreeSet<&str> = current.results.iter().filter(|r| r.status != Status::Skipped).map(|r| r.id.as_str()).collect();
-    let mut d = Diff { same_prompt: baseline.prompt_fingerprint == current.prompt_fingerprint, ..Default::default() };
-    let mut flag_counts: BTreeMap<String, (usize, usize)> = FLAGS.iter().map(|f| (f.to_string(), (0, 0))).collect();
-    for r in current.results.iter().filter(|r| r.status != Status::Skipped) {
+    let old: BTreeMap<&str, &CaseResult> = baseline
+        .results
+        .iter()
+        .filter(|r| r.status != Status::Skipped)
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let new_ids: BTreeSet<&str> = current
+        .results
+        .iter()
+        .filter(|r| r.status != Status::Skipped)
+        .map(|r| r.id.as_str())
+        .collect();
+    let mut d = Diff {
+        same_prompt: baseline.prompt_fingerprint == current.prompt_fingerprint,
+        ..Default::default()
+    };
+    let mut flag_counts: BTreeMap<String, (usize, usize)> =
+        FLAGS.iter().map(|f| (f.to_string(), (0, 0))).collect();
+    for r in current
+        .results
+        .iter()
+        .filter(|r| r.status != Status::Skipped)
+    {
         let Some(b) = old.get(r.id.as_str()) else {
             d.only_current.push(r.id.clone());
             continue;
@@ -234,8 +292,16 @@ pub fn diff(baseline: &Run, current: &Run) -> Diff {
         }
         d.cases.push(c);
     }
-    d.only_baseline = old.keys().filter(|id| !new_ids.contains(*id)).map(|id| id.to_string()).collect();
-    d.flags = flag_counts.into_iter().filter(|(_, (a, b))| a != b).map(|(f, (a, b))| (f, a, b)).collect();
+    d.only_baseline = old
+        .keys()
+        .filter(|id| !new_ids.contains(*id))
+        .map(|id| id.to_string())
+        .collect();
+    d.flags = flag_counts
+        .into_iter()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(f, (a, b))| (f, a, b))
+        .collect();
     d
 }
 
@@ -250,9 +316,17 @@ pub fn diff_markdown(d: &Diff, baseline_name: &str) -> String {
         d.before,
         d.after,
         d.compared,
-        if d.same_prompt { " · same prompt fingerprint" } else { " · prompt changed" }
+        if d.same_prompt {
+            " · same prompt fingerprint"
+        } else {
+            " · prompt changed"
+        }
     );
-    let changed: Vec<&CaseDelta> = d.cases.iter().filter(|c| c.before != c.after || !c.new_flags.is_empty() || !c.cleared_flags.is_empty()).collect();
+    let changed: Vec<&CaseDelta> = d
+        .cases
+        .iter()
+        .filter(|c| c.before != c.after || !c.new_flags.is_empty() || !c.cleared_flags.is_empty())
+        .collect();
     if changed.is_empty() {
         o.push_str("No per-case changes.\n\n");
     } else {
@@ -260,7 +334,16 @@ pub fn diff_markdown(d: &Diff, baseline_name: &str) -> String {
         for c in changed {
             let show = |s: Option<u8>| s.map_or("–".into(), |s| s.to_string());
             let delta = c.delta().map_or("–".into(), |d| format!("{d:+}"));
-            let _ = writeln!(o, "| {} | {} | {} | {} | {} | {} |", c.id, show(c.before), show(c.after), delta, c.new_flags.join(", "), c.cleared_flags.join(", "));
+            let _ = writeln!(
+                o,
+                "| {} | {} | {} | {} | {} | {} |",
+                c.id,
+                show(c.before),
+                show(c.after),
+                delta,
+                c.new_flags.join(", "),
+                c.cleared_flags.join(", ")
+            );
         }
         o.push('\n');
     }
@@ -279,7 +362,11 @@ pub fn diff_markdown(d: &Diff, baseline_name: &str) -> String {
         let _ = writeln!(o, "**Regressions ({}):** {}", ids.len(), ids.join(", "));
     }
     if !d.only_current.is_empty() {
-        let _ = writeln!(o, "\nNew cases (no baseline): {}", d.only_current.join(", "));
+        let _ = writeln!(
+            o,
+            "\nNew cases (no baseline): {}",
+            d.only_current.join(", ")
+        );
     }
     if !d.only_baseline.is_empty() {
         let _ = writeln!(o, "\nIn the baseline only: {}", d.only_baseline.join(", "));
@@ -292,7 +379,14 @@ mod tests {
     use super::*;
     use crate::prompt::{Mode, Profile};
 
-    fn res(id: &str, profile: Profile, mode: Mode, status: Status, score: Option<u8>, flags: &[&str]) -> CaseResult {
+    fn res(
+        id: &str,
+        profile: Profile,
+        mode: Mode,
+        status: Status,
+        score: Option<u8>,
+        flags: &[&str],
+    ) -> CaseResult {
         CaseResult {
             id: id.into(),
             profile,
@@ -302,27 +396,84 @@ mod tests {
             flags: flags.iter().map(|f| f.to_string()).collect(),
             rewrite_cost: Some(0.001),
             judge_cost: (status == Status::Ok).then_some(0.01),
-            latency_ms: matches!(status, Status::Ok | Status::Unjudged).then_some(1000 * u64::from(score.unwrap_or(1)) + 500),
+            latency_ms: matches!(status, Status::Ok | Status::Unjudged)
+                .then_some(1000 * u64::from(score.unwrap_or(1)) + 500),
             ..Default::default()
         }
     }
 
     fn sample() -> Vec<CaseResult> {
         vec![
-            res("a", Profile::General, Mode::Clarify, Status::Ok, Some(2), &[]),
-            res("b", Profile::Coding, Mode::Spec, Status::Ok, Some(1), &["padded"]),
-            res("c", Profile::Coding, Mode::Clarify, Status::Error, Some(0), &[]),
-            res("d", Profile::Human, Mode::Polish, Status::Unjudged, None, &[]),
-            CaseResult { id: "e".into(), status: Status::Skipped, ..Default::default() },
+            res(
+                "a",
+                Profile::General,
+                Mode::Clarify,
+                Status::Ok,
+                Some(2),
+                &[],
+            ),
+            res(
+                "b",
+                Profile::Coding,
+                Mode::Spec,
+                Status::Ok,
+                Some(1),
+                &["padded"],
+            ),
+            res(
+                "c",
+                Profile::Coding,
+                Mode::Clarify,
+                Status::Error,
+                Some(0),
+                &[],
+            ),
+            res(
+                "d",
+                Profile::Human,
+                Mode::Polish,
+                Status::Unjudged,
+                None,
+                &[],
+            ),
+            CaseResult {
+                id: "e".into(),
+                status: Status::Skipped,
+                ..Default::default()
+            },
         ]
     }
 
     #[test]
     fn aggregates_by_profile_mode_and_flag() {
         let s = summarize(&sample());
-        assert_eq!(s.total, Group { cases: 4, scored: 3, score: 3, max: 6 });
-        assert_eq!(s.by_profile["coding"], Group { cases: 2, scored: 2, score: 1, max: 4 });
-        assert_eq!(s.by_profile["human"], Group { cases: 1, scored: 0, score: 0, max: 0 });
+        assert_eq!(
+            s.total,
+            Group {
+                cases: 4,
+                scored: 3,
+                score: 3,
+                max: 6
+            }
+        );
+        assert_eq!(
+            s.by_profile["coding"],
+            Group {
+                cases: 2,
+                scored: 2,
+                score: 1,
+                max: 4
+            }
+        );
+        assert_eq!(
+            s.by_profile["human"],
+            Group {
+                cases: 1,
+                scored: 0,
+                score: 0,
+                max: 0
+            }
+        );
         assert_eq!(s.by_mode["clarify"].score, 2);
         assert!(!s.by_profile.contains_key("chat"));
         assert_eq!(s.flags.len(), FLAGS.len());
@@ -333,30 +484,76 @@ mod tests {
         assert_eq!(s.median_latency_ms, Some(1500));
         assert_eq!(median(vec![4, 1, 3, 2]), Some(2));
         assert_eq!(s.total.percent().map(|p| p.round()), Some(50.0));
-        let md = markdown(&Run { summary: s, results: sample(), ..Default::default() });
-        assert!(md.contains("**Score 3/6 (50%)**") && md.contains("| coding | 2 | 1/4 | 25% |") && md.contains("| padded | 1 |"));
+        let md = markdown(&Run {
+            summary: s,
+            results: sample(),
+            ..Default::default()
+        });
+        assert!(
+            md.contains("**Score 3/6 (50%)**")
+                && md.contains("| coding | 2 | 1/4 | 25% |")
+                && md.contains("| padded | 1 |")
+        );
         assert!(md.contains("| b | 1 | padded |"));
     }
 
     #[test]
     fn diffs_against_a_baseline() {
-        let base = Run { prompt_fingerprint: "x".into(), results: sample(), ..Default::default() };
+        let base = Run {
+            prompt_fingerprint: "x".into(),
+            results: sample(),
+            ..Default::default()
+        };
         let mut now = sample();
         now[0].score = Some(1); // a: 2 → 1
         now[1].flags.clear(); // b: padded cleared, same score
-        now[2] = res("c", Profile::Coding, Mode::Clarify, Status::Ok, Some(0), &["broke_role"]); // c: new flag, same score
-        now.push(res("f", Profile::Chat, Mode::Clarify, Status::Ok, Some(2), &[]));
+        now[2] = res(
+            "c",
+            Profile::Coding,
+            Mode::Clarify,
+            Status::Ok,
+            Some(0),
+            &["broke_role"],
+        ); // c: new flag, same score
+        now.push(res(
+            "f",
+            Profile::Chat,
+            Mode::Clarify,
+            Status::Ok,
+            Some(2),
+            &[],
+        ));
         now.retain(|r| r.id != "d");
-        let cur = Run { prompt_fingerprint: "y".into(), results: now, ..Default::default() };
+        let cur = Run {
+            prompt_fingerprint: "y".into(),
+            results: now,
+            ..Default::default()
+        };
         let d = diff(&base, &cur);
         assert_eq!((d.before, d.after, d.compared), (3, 1 + 1, 3));
-        assert_eq!(d.regressions().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(
+            d.regressions()
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
         assert_eq!(d.only_current, ["f"]);
         assert_eq!(d.only_baseline, ["d"]);
         assert!(!d.same_prompt);
-        assert_eq!(d.flags, vec![("broke_role".to_string(), 0, 1), ("padded".to_string(), 1, 0)]);
+        assert_eq!(
+            d.flags,
+            vec![
+                ("broke_role".to_string(), 0, 1),
+                ("padded".to_string(), 1, 0)
+            ]
+        );
         let md = diff_markdown(&d, "base.json");
-        assert!(md.contains("**Total -1**") && md.contains("| a | 2 | 1 | -1 |") && md.contains("**Regressions (2):** a, c"));
+        assert!(
+            md.contains("**Total -1**")
+                && md.contains("| a | 2 | 1 | -1 |")
+                && md.contains("**Regressions (2):** a, c")
+        );
         assert!(md.contains("New cases (no baseline): f") && md.contains("prompt changed"));
         // Identical runs: no regressions.
         let same = diff(&base, &base);
@@ -366,10 +563,22 @@ mod tests {
 
     #[test]
     fn runs_round_trip_through_json() {
-        let run = Run { version: 1, created: "t".into(), summary: summarize(&sample()), results: sample(), ..Default::default() };
+        let run = Run {
+            version: 1,
+            created: "t".into(),
+            summary: summarize(&sample()),
+            results: sample(),
+            ..Default::default()
+        };
         let text = serde_json::to_string(&run).unwrap();
         assert_eq!(serde_json::from_str::<Run>(&text).unwrap(), run);
         // Older or partial files still load.
-        assert_eq!(serde_json::from_str::<Run>(r#"{"results":[{"id":"a","score":2}]}"#).unwrap().results[0].score, Some(2));
+        assert_eq!(
+            serde_json::from_str::<Run>(r#"{"results":[{"id":"a","score":2}]}"#)
+                .unwrap()
+                .results[0]
+                .score,
+            Some(2)
+        );
     }
 }

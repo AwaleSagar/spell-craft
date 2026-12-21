@@ -1,15 +1,16 @@
 #!/bin/bash
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
-npm run tauri -- build --bundles app
+npm run tauri -- build --bundles app -- --locked
 out="$PWD/src-tauri/target/release/bundle"
 app="$out/macos/Spellcraft.app"
 codesign --verify --deep --strict "$app"
-codesign -dv "$app" 2>&1 | grep -q "flags=.*runtime" || {
+codesign_info=$(codesign -dv "$app" 2>&1)
+if ! grep -q "flags=.*runtime" <<< "$codesign_info"; then
   echo "error: Hardened Runtime is not enabled on $app" >&2
   exit 1
-}
+fi
 mkdir -p "$out/dmg"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -18,3 +19,4 @@ ln -s /Applications "$stage/Applications"
 dmg="$out/dmg/Spellcraft-$(uname -m).dmg"
 hdiutil create -ov -volname Spellcraft -srcfolder "$stage" -format UDZO "$dmg"
 hdiutil verify "$dmg"
+shasum -a 256 "$dmg"
