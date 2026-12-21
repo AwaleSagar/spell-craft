@@ -114,7 +114,9 @@ fn validate(c: &Case) -> Result<(), String> {
         }
     }
     if c.expect.gaps == Some(true) && !c.request().wants_gaps() {
-        return Err("expect.gaps is true but this profile, mode or setting never asks for gaps".into());
+        return Err(
+            "expect.gaps is true but this profile, mode or setting never asks for gaps".into(),
+        );
     }
     Ok(())
 }
@@ -125,7 +127,11 @@ pub fn select(cases: Vec<Case>, only: &[String]) -> Result<Vec<Case>, String> {
         return Ok(cases);
     }
     let known: HashSet<&str> = cases.iter().map(|c| c.id.as_str()).collect();
-    let unknown: Vec<&str> = only.iter().map(String::as_str).filter(|id| !known.contains(id)).collect();
+    let unknown: Vec<&str> = only
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !known.contains(id))
+        .collect();
     if !unknown.is_empty() {
         return Err(format!("unknown case id: {}", unknown.join(", ")));
     }
@@ -165,11 +171,15 @@ pub fn check(case: &Case, rewrite: &str, gaps: &[Gap]) -> Checks {
     }
     match case.expect.gaps {
         Some(false) if !gaps.is_empty() => {
-            c.failures.push(format!("{} open question(s) where none were expected", gaps.len()));
+            c.failures.push(format!(
+                "{} open question(s) where none were expected",
+                gaps.len()
+            ));
             c.needless_gaps = true;
         }
         Some(true) if gaps.is_empty() => {
-            c.failures.push("no open questions where some were expected".into());
+            c.failures
+                .push("no open questions where some were expected".into());
             c.missed_gaps = true;
         }
         _ => (),
@@ -196,12 +206,22 @@ mod tests {
     #[test]
     fn the_case_file_parses_and_every_case_is_valid() {
         let cases = parse(FILE).expect("cases.jsonl must parse");
-        assert!(cases.len() >= 45, "expected the merged suite, got {}", cases.len());
+        assert!(
+            cases.len() >= 45,
+            "expected the merged suite, got {}",
+            cases.len()
+        );
         for c in &cases {
             // Profile and mode round-trip through the app's own enums.
             let v = serde_json::to_value(c).unwrap();
-            assert!(matches!(v["profile"].as_str(), Some("general" | "chat" | "coding" | "image" | "human")));
-            assert!(matches!(v["mode"].as_str(), Some("polish" | "clarify" | "spec" | "shorten")));
+            assert!(matches!(
+                v["profile"].as_str(),
+                Some("general" | "chat" | "coding" | "image" | "human")
+            ));
+            assert!(matches!(
+                v["mode"].as_str(),
+                Some("polish" | "clarify" | "spec" | "shorten")
+            ));
             let p = crate::prompt::payload("m", &c.request());
             assert_eq!(p["messages"][1]["content"], c.text.as_str());
         }
@@ -211,16 +231,38 @@ mod tests {
         for mode in [Mode::Polish, Mode::Clarify, Mode::Spec, Mode::Shorten] {
             assert!(cases.iter().any(|c| c.mode == mode), "{mode:?} has no case");
         }
-        for profile in [Profile::General, Profile::Chat, Profile::Coding, Profile::Image, Profile::Human] {
-            assert!(cases.iter().any(|c| c.profile == profile), "{profile:?} has no case");
+        for profile in [
+            Profile::General,
+            Profile::Chat,
+            Profile::Coding,
+            Profile::Image,
+            Profile::Human,
+        ] {
+            assert!(
+                cases.iter().any(|c| c.profile == profile),
+                "{profile:?} has no case"
+            );
         }
         assert!(cases.iter().any(|c| c.expect.gaps == Some(true)));
-        assert!(cases.iter().any(|c| c.expect.gaps == Some(false) && c.request().wants_gaps()));
+        assert!(cases
+            .iter()
+            .any(|c| c.expect.gaps == Some(false) && c.request().wants_gaps()));
         assert!(cases.iter().filter(|c| !c.spellbook.is_empty()).count() >= 2);
         // Notes reach the judge, so they must not name models or vendors.
         for c in &cases {
             let note = c.note.to_lowercase();
-            for name in ["deepseek", "claude", "gpt", "gemini", "mistral", "qwen", "haiku", "luna", "anthropic", "openai"] {
+            for name in [
+                "deepseek",
+                "claude",
+                "gpt",
+                "gemini",
+                "mistral",
+                "qwen",
+                "haiku",
+                "luna",
+                "anthropic",
+                "openai",
+            ] {
                 assert!(!note.contains(name), "{} note names {name}", c.id);
             }
         }
@@ -233,10 +275,18 @@ mod tests {
         assert!(parse(r#"{"id":"a","text":"x","profile":"robot","mode":"spec"}"#).is_err());
         assert!(parse(r#"{"id":"a","text":"x","profile":"chat","mode":"louder"}"#).is_err());
         assert!(parse(r#"{"id":"a","text":"x","profile":"chat"}"#).is_err());
-        assert!(parse(r#"{"id":"a","text":"x","profile":"chat","mode":"spec","expect":{"gap":true}}"#).is_err());
-        assert!(parse(&format!("{ok}\n\n{ok}")).unwrap_err().contains("duplicate"));
+        assert!(parse(
+            r#"{"id":"a","text":"x","profile":"chat","mode":"spec","expect":{"gap":true}}"#
+        )
+        .is_err());
+        assert!(parse(&format!("{ok}\n\n{ok}"))
+            .unwrap_err()
+            .contains("duplicate"));
         assert!(parse(r#"{"id":"a b","text":"x","profile":"chat","mode":"spec"}"#).is_err());
-        assert!(parse(r#"{"id":"a","text":"x","profile":"human","mode":"polish","expect":{"gaps":true}}"#).is_err());
+        assert!(parse(
+            r#"{"id":"a","text":"x","profile":"human","mode":"polish","expect":{"gaps":true}}"#
+        )
+        .is_err());
         assert!(parse("").is_err());
     }
 
@@ -244,15 +294,25 @@ mod tests {
     fn select_keeps_file_order_and_rejects_unknown_ids() {
         let cases = parse("{\"id\":\"a\",\"text\":\"x\",\"profile\":\"chat\",\"mode\":\"spec\"}\n{\"id\":\"b\",\"text\":\"y\",\"profile\":\"chat\",\"mode\":\"spec\"}").unwrap();
         let picked = select(cases.clone(), &["b".into(), "a".into()]).unwrap();
-        assert_eq!(picked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            picked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         assert!(select(cases, &["zzz".into()]).unwrap_err().contains("zzz"));
     }
 
     #[test]
     fn checks_cover_keep_avoid_shorter_and_gaps() {
         let mut c = parse(r#"{"id":"a","text":"keep the JSON the same please","profile":"coding","mode":"clarify","expect":{"keep":["json","422"],"avoid":["rust"],"shorter":true,"gaps":false}}"#).unwrap().remove(0);
-        let gap = Gap { label: "Stack".into(), options: vec!["Rust".into()] };
-        let r = check(&c, "Keep the JSON exactly the same, and crusty bits.", &[gap]);
+        let gap = Gap {
+            label: "Stack".into(),
+            options: vec!["Rust".into()],
+        };
+        let r = check(
+            &c,
+            "Keep the JSON exactly the same, and crusty bits.",
+            &[gap],
+        );
         assert_eq!(r.failures.len(), 3, "{:?}", r.failures);
         assert!(r.needless_gaps && r.ignored_mode && !r.invented_specifics && !r.missed_gaps);
         let r = check(&c, "JSON 422, Rust.", &[]);

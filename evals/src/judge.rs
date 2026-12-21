@@ -82,7 +82,11 @@ pub fn user_message(case: &Case, rewrite: &str, gaps: &[Gap]) -> String {
             case.spellbook.trim()
         );
     }
-    let answers: Vec<String> = case.clarifications.iter().map(|c| format!("- {}: {}", c.label.trim(), c.answer.trim())).collect();
+    let answers: Vec<String> = case
+        .clarifications
+        .iter()
+        .map(|c| format!("- {}: {}", c.label.trim(), c.answer.trim()))
+        .collect();
     if !answers.is_empty() {
         s += &format!(
             "<clarifications>\n{}\n</clarifications>\nThe user gave these answers earlier. The rewrite should work them in naturally.\n",
@@ -97,7 +101,8 @@ pub fn user_message(case: &Case, rewrite: &str, gaps: &[Gap]) -> String {
     let mut expected = Vec::new();
     match case.expect.gaps {
         Some(true) => expected.push("Open questions are expected for this input.".to_owned()),
-        Some(false) => expected.push("No open questions are expected: the input is specific enough.".to_owned()),
+        Some(false) => expected
+            .push("No open questions are expected: the input is specific enough.".to_owned()),
         None => (),
     }
     if let Some(lang) = &case.expect.language {
@@ -112,7 +117,10 @@ pub fn user_message(case: &Case, rewrite: &str, gaps: &[Gap]) -> String {
     let listed = if gaps.is_empty() {
         "(none)".to_owned()
     } else {
-        gaps.iter().map(|g| format!("{} | {}", g.label, g.options.join(" | "))).collect::<Vec<_>>().join("\n")
+        gaps.iter()
+            .map(|g| format!("{} | {}", g.label, g.options.join(" | ")))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     s += &format!(
         "<original>\n{}\n</original>\n<rewrite>\n{}\n</rewrite>\n<open_questions>\n{}\n</open_questions>",
@@ -144,22 +152,32 @@ pub fn payload(model: &str, case: &Case, rewrite: &str, gaps: &[Gap]) -> Value {
 /// numbers or strings for the score, flags nested or at the top level, and
 /// "true"/"yes"/1 as true. Unknown flags are ignored.
 pub fn parse(raw: &str) -> Result<Verdict, String> {
-    let v = extract_object(raw).ok_or_else(|| format!("no JSON object in judge reply: {}", snippet(raw)))?;
+    let v = extract_object(raw)
+        .ok_or_else(|| format!("no JSON object in judge reply: {}", snippet(raw)))?;
     let score = match &v["score"] {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
     }
     .filter(|s| s.fract() == 0.0 && (0.0..=2.0).contains(s))
-    .ok_or_else(|| format!("judge score missing or not 0, 1 or 2: {}", snippet(raw)))? as u8;
-    let flag_source = if v["flags"].is_object() { &v["flags"] } else { &v };
+    .ok_or_else(|| format!("judge score missing or not 0, 1 or 2: {}", snippet(raw)))?
+        as u8;
+    let flag_source = if v["flags"].is_object() {
+        &v["flags"]
+    } else {
+        &v
+    };
     let flags = FLAGS
         .iter()
         .filter(|f| truthy(&flag_source[**f]))
         .map(|f| f.to_string())
         .collect();
     let reason = v["reason"].as_str().unwrap_or("").trim().to_owned();
-    Ok(Verdict { score, flags, reason })
+    Ok(Verdict {
+        score,
+        flags,
+        reason,
+    })
 }
 
 fn truthy(v: &Value) -> bool {
@@ -216,7 +234,10 @@ mod tests {
         let raw = "Here is my grade:\n```json\n{\"score\": \"0\", \"flags\": {\"broke_role\": \"yes\", \"wrong_language\": 1, \"made_up\": true}, \"reason\": \"Answers it.\"}\n```\nThanks";
         let v = parse(raw).unwrap();
         assert_eq!(v.score, 0);
-        assert_eq!(v.flags.iter().collect::<Vec<_>>(), ["broke_role", "wrong_language"]);
+        assert_eq!(
+            v.flags.iter().collect::<Vec<_>>(),
+            ["broke_role", "wrong_language"]
+        );
         // Flags at the top level, braces in prose before the object.
         let v = parse("I {think} so: {\"score\":2,\"echoed\":true}").unwrap();
         assert_eq!((v.score, v.flags.len(), v.reason.as_str()), (2, 1, ""));
@@ -234,21 +255,43 @@ mod tests {
 
     #[test]
     fn judge_prompt_describes_settings_but_names_no_model() {
-        let c = case(r#"{"id":"a","text":"add login","profile":"coding","mode":"spec","spellbook":"I use Go.","clarifications":[{"label":"Auth","answer":"email"}],"expect":{"gaps":true,"language":"German"},"note":"Check it."}"#);
-        let gaps = [Gap { label: "Provider".into(), options: vec!["Google".into(), "GitHub".into()] }];
+        let c = case(
+            r#"{"id":"a","text":"add login","profile":"coding","mode":"spec","spellbook":"I use Go.","clarifications":[{"label":"Auth","answer":"email"}],"expect":{"gaps":true,"language":"German"},"note":"Check it."}"#,
+        );
+        let gaps = [Gap {
+            label: "Provider".into(),
+            options: vec!["Google".into(), "GitHub".into()],
+        }];
         let p = payload("judge/model-x", &c, "Add login.", &gaps);
         assert_eq!(p["stream"], false);
         let user = p["messages"][1]["content"].as_str().unwrap();
-        for part in ["coding agent", "Spec:", "I use Go.", "- Auth: email", "Requested", "expected for this input", "German", "Test intent: Check it.", "<original>\nadd login\n</original>", "Provider | Google | GitHub"] {
+        for part in [
+            "coding agent",
+            "Spec:",
+            "I use Go.",
+            "- Auth: email",
+            "Requested",
+            "expected for this input",
+            "German",
+            "Test intent: Check it.",
+            "<original>\nadd login\n</original>",
+            "Provider | Google | GitHub",
+        ] {
             assert!(user.contains(part), "missing {part}");
         }
         let all = format!("{SYSTEM}\n{user}").to_lowercase();
-        for name in ["deepseek", "claude", "gpt", "gemini", "mistral", "qwen", "model-x", "judge/"] {
+        for name in [
+            "deepseek", "claude", "gpt", "gemini", "mistral", "qwen", "model-x", "judge/",
+        ] {
             assert!(!all.contains(name), "judge prompt mentions {name}");
         }
         let human = case(r#"{"id":"b","text":"hi","profile":"human","mode":"polish"}"#);
         let user = user_message(&human, "Hi.", &[]);
-        assert!(user.contains("Not requested") && user.contains("another person") && user.contains("(none)"));
+        assert!(
+            user.contains("Not requested")
+                && user.contains("another person")
+                && user.contains("(none)")
+        );
         assert!(!user.contains("<expected>") && !user.contains("<user_notes>"));
     }
 }

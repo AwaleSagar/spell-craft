@@ -194,7 +194,10 @@ fn append_bounded(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
 }
 
 async fn read_json_bounded(mut response: reqwest::Response, max_bytes: usize) -> Option<Value> {
-    if response.content_length().is_some_and(|n| n > max_bytes as u64) {
+    if response
+        .content_length()
+        .is_some_and(|n| n > max_bytes as u64)
+    {
         return None;
     }
     let mut body = Vec::new();

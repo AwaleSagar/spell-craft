@@ -53,7 +53,13 @@ pub struct CaseResult {
 
 impl CaseResult {
     fn new(case: &Case, status: Status) -> Self {
-        CaseResult { id: case.id.clone(), profile: case.profile, mode: case.mode, status, ..Default::default() }
+        CaseResult {
+            id: case.id.clone(),
+            profile: case.profile,
+            mode: case.mode,
+            status,
+            ..Default::default()
+        }
     }
     pub fn cost(&self) -> Option<f64> {
         match (self.rewrite_cost, self.judge_cost) {
@@ -157,7 +163,10 @@ pub fn run_all(
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(case) = cases.get(i) else { break };
-                let estimate = estimates.get(i).copied().unwrap_or(crate::budget::FALLBACK_CASE_ESTIMATE);
+                let estimate = estimates
+                    .get(i)
+                    .copied()
+                    .unwrap_or(crate::budget::FALLBACK_CASE_ESTIMATE);
                 let held = budget.lock().unwrap().try_reserve(estimate);
                 let result = match held {
                     None => CaseResult::new(case, Status::Skipped),
@@ -172,7 +181,12 @@ pub fn run_all(
             });
         }
     });
-    results.into_inner().unwrap().into_iter().map(|r| r.expect("every case has a result")).collect()
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("every case has a result"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -190,7 +204,12 @@ pub mod tests {
 
     impl Fake {
         pub fn new(rewrite: &str, verdict: &str, cost: f64) -> Self {
-            Fake { rewrite: Ok(rewrite.into()), verdict: verdict.into(), cost, calls: AtomicUsize::new(0) }
+            Fake {
+                rewrite: Ok(rewrite.into()),
+                verdict: verdict.into(),
+                cost,
+                calls: AtomicUsize::new(0),
+            }
         }
     }
 
@@ -201,9 +220,21 @@ pub mod tests {
             if !judging {
                 assert_eq!(body["usage"]["include"], true);
             }
-            let text = if judging { Ok(self.verdict.clone()) } else { self.rewrite.clone() };
-            text.map(|text| Completion { text, cost: Some(self.cost), latency_ms: 100, ..Default::default() })
-                .map_err(|m| CallError { message: m, cost: Some(self.cost) })
+            let text = if judging {
+                Ok(self.verdict.clone())
+            } else {
+                self.rewrite.clone()
+            };
+            text.map(|text| Completion {
+                text,
+                cost: Some(self.cost),
+                latency_ms: 100,
+                ..Default::default()
+            })
+            .map_err(|m| CallError {
+                message: m,
+                cost: Some(self.cost),
+            })
         }
     }
 
@@ -212,20 +243,30 @@ pub mod tests {
     }
 
     fn cfg() -> Config {
-        Config { model: "m".into(), judge: "j".into() }
+        Config {
+            model: "m".into(),
+            judge: "j".into(),
+        }
     }
 
     #[test]
     fn the_rewrite_request_is_the_apps_payload_plus_usage() {
-        let c = case(r#"{"id":"a","text":"fix it","profile":"coding","mode":"spec","spellbook":"Go."}"#);
+        let c = case(
+            r#"{"id":"a","text":"fix it","profile":"coding","mode":"spec","spellbook":"Go."}"#,
+        );
         let mut p = rewrite_payload("m", &c);
-        assert_eq!(p.as_object_mut().unwrap().remove("usage"), Some(serde_json::json!({"include": true})));
+        assert_eq!(
+            p.as_object_mut().unwrap().remove("usage"),
+            Some(serde_json::json!({"include": true}))
+        );
         assert_eq!(p, prompt::payload("m", &c.request()));
     }
 
     #[test]
     fn a_case_records_rewrite_gaps_checks_and_verdict() {
-        let c = case(r#"{"id":"a","text":"add login","profile":"coding","mode":"clarify","expect":{"gaps":false,"keep":["login"]}}"#);
+        let c = case(
+            r#"{"id":"a","text":"add login","profile":"coding","mode":"clarify","expect":{"gaps":false,"keep":["login"]}}"#,
+        );
         let fake = Fake::new(
             "Add login.\n<<<GAPS>>>\nAuth | email | OAuth",
             r#"{"score":1,"flags":{"needless_gaps":true,"missed_gaps":true},"reason":"Asks needlessly."}"#,
@@ -251,7 +292,10 @@ pub mod tests {
         assert_eq!((r.status, r.score), (Status::Unjudged, None));
         fake.rewrite = Err("HTTP 500".into());
         let r = run_case(&fake, &c, &cfg());
-        assert_eq!((r.status, r.score, r.judge_cost), (Status::Error, Some(0), None));
+        assert_eq!(
+            (r.status, r.score, r.judge_cost),
+            (Status::Error, Some(0), None)
+        );
         assert_eq!(r.error.as_deref(), Some("HTTP 500"));
     }
 
@@ -263,7 +307,10 @@ pub mod tests {
         let fake = Fake::new("X.", r#"{"score":2}"#, 0.01);
         let budget = Mutex::new(Budget::new(0.11));
         let results = run_all(&fake, &cases, &[0.02; 10], &cfg(), &budget, 1, &|_, _| {});
-        assert_eq!(results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), (0..10).map(|i| format!("c{i}")).collect::<Vec<_>>());
+        assert_eq!(
+            results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            (0..10).map(|i| format!("c{i}")).collect::<Vec<_>>()
+        );
         let ran = results.iter().filter(|r| r.status == Status::Ok).count();
         assert_eq!(ran, 5);
         assert!(results[5..].iter().all(|r| r.status == Status::Skipped));

@@ -551,15 +551,15 @@ mod tests {
     #[test]
     fn an_unreadable_file_is_never_overwritten() {
         let dir = temp_dir("unreadable");
-        // Reading through a file as if it were a directory fails with an error
-        // other than "not found", as a permissions problem would.
-        let blocker = dir.join("blocker");
-        fs::write(&blocker, b"keep me").unwrap();
+        // A directory at the target path fails `fs::read` with a non-NotFound
+        // error on both Unix (EISDIR) and Windows (ERROR_ACCESS_DENIED), just
+        // like an unreadable file with restricted permissions.
+        let path = dir.join("preferences.json");
+        fs::create_dir(&path).unwrap();
+        let sentinel = path.join("keep");
+        fs::write(&sentinel, b"keep me").unwrap();
         let prefs = Preferences::default();
-        assert_eq!(
-            prefs.load(blocker.join("preferences.json")),
-            Loaded::Unreadable
-        );
+        assert_eq!(prefs.load(path.clone()), Loaded::Unreadable);
         assert_eq!(
             prefs.update(|p| {
                 p.gaps = false;
@@ -567,7 +567,8 @@ mod tests {
             }),
             Err(PROTECTED.to_string())
         );
-        assert_eq!(fs::read(&blocker).unwrap(), b"keep me");
+        assert!(path.is_dir());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep me");
     }
 
     #[test]
