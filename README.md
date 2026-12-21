@@ -1,8 +1,37 @@
 # <img src="src/mark.svg" width="40" alt="" align="center"> Spellcraft for macOS and Windows
 
-Spellcraft rewrites a selected prompt in the app where you wrote it. Press **⌘⇧E** on Mac or **Ctrl+Shift+E** on Windows to get one streamed rewrite. If nothing is selected but the cursor is in a supported text box, Spellcraft rewrites everything in that box (up to 20,000 characters; never terminal scrollback). Choose **Replace** to update the original selection, **Copy** to put it on the clipboard, or **Retry** to rewrite the original again. Escape closes the popup and cancels an active request.
+**Turn a $1 API key into ~12,500 sharper prompts—and noticeably better code—without leaving your editor.**
+
+Spellcraft is a lightweight desktop app for macOS and Windows that rewrites a selected prompt in the app where you wrote it. Press **⌘⇧E** on Mac or **Ctrl+Shift+E** on Windows to get one streamed rewrite. If nothing is selected but the cursor is in a supported text box, Spellcraft rewrites everything in that box (up to 20,000 characters; never terminal scrollback). Choose **Replace** to update the original selection, **Copy** to put it on the clipboard, or **Retry** to rewrite the original again. Escape closes the popup and cancels an active request.
 
 <img src="docs/welcome.png" width="680" alt="Spellcraft setup on macOS">
+
+## Why $1 here saves hours in your codebase
+
+Modern LLMs and coding agents are built around structured system-instruction prompts. When you send them a vague, off-the-cuff prompt (`"fix the broken checkout"`, `"code for login"`, `"why is it slow"`), the model is forced to guess your scope, skip reading existing code, invent assumptions, and generate bloated diffs you have to debug and rewrite.
+
+The problem usually isn't the model—it's the gap between what you typed and the instructions that actually steer it. Spellcraft closes that gap before your prompt ever reaches your coding agent:
+
+- **Before:** `code for login`
+- **After (1 keystroke):** `Write the code for login, including the credential submission flow, success and failure handling, and a check that valid credentials succeed while invalid ones are rejected. State any assumptions about the stack or authentication approach.`
+
+### What $1 actually buys you
+
+Spellcraft uses your own [OpenRouter](https://openrouter.ai) API key. With the default model (`DeepSeek V4.1 Flash 1214`), rewrites cost roughly **$0.08 per 1,000 prompts** (see [model benchmarks](docs/vague-prompt-test.md)):
+
+- **$1 ≈ 12,500 rewrites**—months of daily coding.
+- **Fewer wasted agent turns:** A clear, scoped prompt on the first try avoids multiple rounds of expensive frontier-model retries, half-broken refactors, and review churn.
+- **Built-in system-prompt engineering:** Spellcraft pairs your rough text with destination-aware system instructions tuned for where you're typing—giving you the leverage of well-crafted system prompts without writing boilerplate every time.
+
+## Shape the rewrite
+
+![A rewrite in dark mode with a choice of tone](docs/rewrite.png)
+
+- **Destination.** Spellcraft guesses where the text is going from the app you're in (and on macOS, the browser site): a **Coding** agent, **Chat** assistant, **Image** generator, a **Human**, or **General**. Each destination uses tailored rewrite rules—for example, a Coding rewrite enforces scope, asks the agent to read relevant code first, defines how to verify the result, and never invents file names or frameworks, while a message to a person is polished rather than turned into a prompt. Click the destination in the popup to change it. Spellcraft remembers your choice for that app, and **Settings › App destinations** lists and forgets these choices.
+- **Mode.** **Polish** only fixes wording, **Clarify** (the default) makes the request clear and checkable, **Spec** turns it into a short brief (goal, context, constraints, done when, out of scope), and **Shorten** tightens it. Press **⌘1**–**⌘4** on Mac or **Ctrl+1**–**Ctrl+4** on Windows in the popup. Spellcraft remembers the mode per destination.
+- **Clarifying questions.** When missing details would change the result, chips under the rewrite suggest answers (for example *Audience: customers*). Click one, or choose **Other…**, to rewrite again with that detail. Turn this off in Settings.
+- **Spellbook.** Optional notes about you, globally and per destination (up to 600 characters each), used only where they clearly apply.
+- **Show changes.** Highlights what the rewrite added or removed, computed locally.
 
 ## Set up on Windows
 
@@ -15,16 +44,6 @@ Run the x64 setup executable, open Spellcraft from Start, and enter your OpenRou
 3. Choose **Grant Access…** to allow text selection through macOS Accessibility. If macOS requests a restart, quit Spellcraft from the menu bar and reopen it. You can also use **New Prompt…** without this permission.
 4. Choose **Finish Setup**. In **Settings**, choose a model or enter a custom OpenRouter model ID. Click the shortcut keys to record a new combination with Command, Option, or Control and a letter, digit, or Space. Enable the floating **Enhance** button or launch at login if desired.
 5. Close Settings. The quill in the menu bar offers **New Prompt…**, **Settings…**, and **Quit Spellcraft**.
-
-## Shape the rewrite
-
-![A rewrite in dark mode with a choice of tone](docs/rewrite.png)
-
-- **Destination.** Spellcraft guesses where the text is going from the app you're in (and on macOS, the browser site): a chat assistant, a coding agent, an image generator, a person, or general. Each destination gets slightly different rewrite rules. For example, a message to a person is polished rather than turned into a prompt. Click the destination in the popup to change it. Spellcraft remembers your choice for that app, and **Settings › App destinations** lists and forgets these choices.
-- **Mode.** **Polish** only fixes wording, **Clarify** (the default) makes the request clear and checkable, **Spec** turns it into a short brief (goal, context, constraints, done when, out of scope), and **Shorten** tightens it. Press **⌘1**–**⌘4** on Mac or **Ctrl+1**–**Ctrl+4** on Windows in the popup. Spellcraft remembers the mode per destination.
-- **Clarifying questions.** When missing details would change the result, chips under the rewrite suggest answers (for example *Audience: customers*). Click one, or choose **Other…**, to rewrite again with that detail. Turn this off in Settings.
-- **Spellbook.** Optional notes about you, globally and per destination (up to 600 characters each), used only where they clearly apply.
-- **Show changes.** Highlights what the rewrite added or removed, computed locally.
 
 ## What leaves the device
 
