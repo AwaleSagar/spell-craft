@@ -1,6 +1,7 @@
 //! The only network code. Everything else talks to a `Backend`, so it can be tested offline.
 
 use serde_json::Value;
+use spellcraft_core::sse::{Stream, StreamError};
 use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
@@ -99,58 +100,40 @@ fn cost_of(event: &Value) -> Option<f64> {
     event["usage"]["cost"].as_f64()
 }
 
-/// Reads an OpenRouter SSE stream with the same rules as the app's router:
-/// error events fail, a finish reason other than "stop" fails, the stream must
-/// end with [DONE] or a "stop" finish reason, and the text must not be empty.
+/// Reads an OpenRouter SSE stream with the app's own parser
+/// (`spellcraft_core::sse`), so a response the app would reject fails here too.
 pub fn parse_stream(reader: impl BufRead, start: Instant) -> Result<Completion, CallError> {
-    let mut c = Completion::default();
-    let mut stopped = false;
+    let mut stream = Stream::default();
+    let mut first_token_ms = None;
     let mut done = false;
-    let fail = |c: &Completion, message: String| CallError { message, cost: c.cost };
+    let fail = |s: &Stream, message: String| CallError { message, cost: s.cost };
     for line in reader.split(b'\n') {
-        let line = line.map_err(|e| fail(&c, format!("connection interrupted: {e}")))?;
-        let line = String::from_utf8(line).map_err(|_| fail(&c, "invalid response encoding".into()))?;
-        let Some(data) = line.trim_end_matches('\r').strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data == "[DONE]" {
+        let mut line = line.map_err(|e| fail(&stream, format!("connection interrupted: {e}")))?;
+        line.push(b'\n');
+        let finished = stream.feed(&line).map_err(|e| fail(&stream, describe(e)))?;
+        if first_token_ms.is_none() && !stream.text.is_empty() {
+            first_token_ms = Some(start.elapsed().as_millis() as u64);
+        }
+        if finished {
             done = true;
             break;
         }
-        let event: Value = serde_json::from_str(data).map_err(|_| fail(&c, "incomplete response event".into()))?;
-        if let Some(cost) = cost_of(&event) {
-            c.cost = Some(cost);
-        }
-        if c.provider.is_none() {
-            c.provider = event["provider"].as_str().map(str::to_owned);
-        }
-        if !event["error"].is_null() || !event["choices"][0]["error"].is_null() {
-            let e = if event["error"].is_null() { &event["choices"][0]["error"] } else { &event["error"] };
-            return Err(fail(&c, format!("provider error: {}", e["message"].as_str().unwrap_or("unknown"))));
-        }
-        let choice = &event["choices"][0];
-        if let Some(text) = choice["delta"]["content"].as_str() {
-            if !text.is_empty() && c.first_token_ms.is_none() {
-                c.first_token_ms = Some(start.elapsed().as_millis() as u64);
-            }
-            c.text.push_str(text);
-        }
-        if let Some(reason) = choice["finish_reason"].as_str() {
-            if reason != "stop" {
-                return Err(fail(&c, format!("the model stopped early ({reason})")));
-            }
-            stopped = true;
-        }
     }
-    c.latency_ms = start.elapsed().as_millis() as u64;
-    if !done && !stopped {
-        return Err(fail(&c, "connection interrupted before the rewrite finished".into()));
+    let latency_ms = start.elapsed().as_millis() as u64;
+    stream.finish(done).map_err(|e| fail(&stream, describe(e)))?;
+    Ok(Completion { text: stream.text, cost: stream.cost, latency_ms, first_token_ms, provider: stream.provider })
+}
+
+fn describe(e: StreamError) -> String {
+    match e {
+        StreamError::Encoding => "invalid response encoding".into(),
+        StreamError::Malformed => "incomplete response event".into(),
+        StreamError::Provider(m) => format!("provider error: {m}"),
+        StreamError::StoppedEarly(reason) => format!("the model stopped early ({reason})"),
+        StreamError::TooLong => "response too long".into(),
+        StreamError::Interrupted => "connection interrupted before the rewrite finished".into(),
+        StreamError::Empty => "the model returned no text".into(),
     }
-    if c.text.trim().is_empty() {
-        return Err(fail(&c, "the model returned no text".into()));
-    }
-    Ok(c)
 }
 
 /// Reads a non-streamed chat-completions response.

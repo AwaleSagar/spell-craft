@@ -1,0 +1,666 @@
+import { useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Accessibility,
+  CheckCircle2,
+  CircleAlert,
+  Coins,
+  Cpu,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Keyboard,
+  LoaderCircle,
+  LockKeyhole,
+  MessageCircleQuestionMark,
+  MousePointer2,
+  Power,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import logo from "./mark.svg";
+import { Row, Toggle, Wordmark } from "./components";
+import { isProfile, models, profileNames } from "./domain";
+import {
+  configure as save,
+  getCredits,
+  getSettings,
+  newPrompt,
+  onRefresh,
+  type Credits,
+  type SettingAction,
+  type Settings,
+} from "./ipc";
+import { windows } from "./platform";
+
+// Resolves to false when the backend refused the change (the error is shown).
+type Configure = (action: SettingAction, value?: string) => Promise<boolean>;
+function Shortcut({
+  settings: s,
+  configure,
+}: {
+  settings: Settings;
+  configure: Configure;
+}) {
+  const [recording, setRecording] = useState(false);
+  const symbols: Record<string, string> = windows
+    ? { Command: "Win", Control: "Ctrl" }
+    : {
+        Command: "⌘",
+        Shift: "⇧",
+        Control: "⌃",
+        Alt: "⌥",
+      };
+  return (
+    <button
+      className={"shortcut " + (recording ? "active" : "")}
+      aria-label="Change keyboard shortcut"
+      onClick={(e) => {
+        e.currentTarget.focus();
+        setRecording(true);
+      }}
+      onBlur={() => setRecording(false)}
+      onKeyDown={(e) => {
+        if (!recording || e.key === "Tab") return;
+        e.preventDefault();
+        if (e.key === "Escape") {
+          setRecording(false);
+          return;
+        }
+        if (!e.metaKey && !e.ctrlKey && !e.altKey) return;
+        if (!/^(Key[A-Z]|Digit[0-9]|Space)$/.test(e.code)) return;
+        const shortcut = [
+          e.ctrlKey && "Control",
+          e.altKey && "Alt",
+          e.shiftKey && "Shift",
+          e.metaKey && "Command",
+          e.code.replace(/^(Key|Digit)/, ""),
+        ]
+          .filter(Boolean)
+          .join("+");
+        setRecording(false);
+        void configure("shortcut", shortcut);
+      }}
+    >
+      {recording
+        ? "Type shortcut"
+        : s.shortcut
+            .split("+")
+            .map((k) => <kbd key={k}>{symbols[k] || k}</kbd>)}
+    </button>
+  );
+}
+const usd = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+});
+// The balance is masked like a password unless the user chooses to see it.
+// The eye button saves that choice as a setting: while it is on, a fresh
+// balance is fetched each time Settings opens; while it is off, the number is
+// neither fetched nor in the page.
+function CreditsRow({
+  on,
+  save,
+  fail,
+}: {
+  on: boolean;
+  save: (on: boolean) => Promise<boolean>;
+  fail: (message: string) => void;
+}) {
+  const [credits, setCredits] = useState<Credits>();
+  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
+  const asked = useRef(false);
+  const latest = useRef(on);
+  latest.current = on;
+  const hide = () => {
+    request.current++;
+    setCredits(undefined);
+    setLoading(false);
+  };
+  const load = async () => {
+    const id = ++request.current;
+    // A reveal the user just asked for is undone if it fails; a failed lookup
+    // when Settings opens leaves their saved choice alone.
+    const revert = asked.current;
+    asked.current = false;
+    setLoading(true);
+    fail("");
+    try {
+      const next = await getCredits();
+      if (id === request.current) setCredits(next);
+    } catch (e) {
+      if (id !== request.current) return;
+      setCredits(undefined);
+      // Saving clears the error line, so turn the setting off first.
+      if (revert) await save(false);
+      fail(String(e));
+    } finally {
+      if (id === request.current) setLoading(false);
+    }
+  };
+  useEffect(() => {
+    if (on) void load();
+    else hide();
+  }, [on]);
+  useEffect(() => {
+    // Settings reopened: refresh the balance if it is shown, else keep it out.
+    const off = onRefresh(() => (latest.current ? void load() : hide()));
+    return () => {
+      void off.then((f) => f());
+    };
+  }, []);
+  const toggle = () => {
+    asked.current = !on;
+    void save(!on);
+  };
+  const label = on ? "Hide credits" : "Show credits";
+  return (
+    <Row
+      icon={Coins}
+      title="Remaining credits"
+      desc={
+        !credits
+          ? on
+            ? "Your OpenRouter balance."
+            : "Your OpenRouter balance. Click the eye to show it here."
+          : credits.scope === "account"
+            ? "Your OpenRouter account balance."
+            : "Left on this key’s spending limit."
+      }
+    >
+      <output
+        className={"credits " + (credits ? "" : "masked")}
+        aria-label="Remaining credits"
+      >
+        {credits ? usd.format(credits.remaining) : "••••••"}
+      </output>
+      <button
+        className="icon"
+        title={label}
+        aria-label={label}
+        aria-pressed={on}
+        onClick={toggle}
+      >
+        {loading ? (
+          <LoaderCircle size={15} className="spin" />
+        ) : on ? (
+          <EyeOff size={15} />
+        ) : (
+          <Eye size={15} />
+        )}
+      </button>
+    </Row>
+  );
+}
+const NOTE_LIMIT = 600;
+// Counts characters as the backend does (code points, not UTF-16 units).
+const length = (text: string) => [...text].length;
+// One Spellbook note. Edits stay local until the field loses focus; a refresh
+// from the backend never overwrites text the user is typing.
+function SpellbookNote({
+  id,
+  label,
+  saved,
+  placeholder,
+  configure,
+  action,
+}: {
+  id: string;
+  label: string;
+  saved: string;
+  placeholder: string;
+  configure: Configure;
+  action: SettingAction;
+}) {
+  const [text, setText] = useState(saved);
+  const editing = useRef(false);
+  // Text sent but not yet reflected in `saved`, so a quick refocus does not
+  // send it twice.
+  const sending = useRef<string>(undefined);
+  useEffect(() => {
+    sending.current = undefined;
+    if (!editing.current) setText(saved);
+  }, [saved]);
+  const count = length(text);
+  const over = count > NOTE_LIMIT;
+  return (
+    <div className="spell">
+      <div className="spell-head">
+        <label htmlFor={id}>{label}</label>
+        <span id={id + "-count"} className={"count " + (over ? "danger" : "")}>
+          {count}/{NOTE_LIMIT}
+        </span>
+      </div>
+      <textarea
+        id={id}
+        rows={2}
+        value={text}
+        placeholder={placeholder}
+        aria-invalid={over}
+        aria-describedby={id + "-count"}
+        onFocus={() => (editing.current = true)}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={async () => {
+          editing.current = false;
+          if (text === saved || text === sending.current) return;
+          sending.current = text;
+          if (!(await configure(action, text))) sending.current = undefined;
+        }}
+      />
+    </div>
+  );
+}
+function Spellbook({
+  settings: s,
+  configure,
+}: {
+  settings: Settings;
+  configure: Configure;
+}) {
+  const placeholders: Record<string, string> = {
+    chat: "Example: Answer in plain language and keep it brief.",
+    coding:
+      "Example: Rust and TypeScript. Tests use cargo test and Playwright.",
+    image: "Example: Flat illustration style, muted colors.",
+    human: "Example: Friendly but direct. My team uses first names.",
+  };
+  return (
+    <section aria-labelledby="spellbook-title">
+      <div className="heading">
+        <h2 id="spellbook-title">Spellbook</h2>
+        <p>
+          Saved locally. Sent with a rewrite only for the destination it belongs
+          to.
+        </p>
+      </div>
+      <div className="group">
+        <SpellbookNote
+          id="note-all"
+          label="All destinations"
+          saved={s.spellbook}
+          placeholder="Example: I’m a backend engineer. I prefer concise answers."
+          configure={configure}
+          action="spellbook"
+        />
+        {(["chat", "coding", "image", "human"] as const).map((p) => (
+          <SpellbookNote
+            key={p}
+            id={"note-" + p}
+            label={profileNames[p]}
+            saved={s.notes[p] ?? ""}
+            placeholder={placeholders[p]}
+            configure={configure}
+            action={`note.${p}` as const}
+          />
+        ))}
+      </div>
+    </section>
+  );
+}
+function Destinations({
+  settings: s,
+  configure,
+}: {
+  settings: Settings;
+  configure: Configure;
+}) {
+  const apps = Object.entries(s.overrides).sort(([a, x], [b, y]) =>
+    (x.app || a).localeCompare(y.app || b),
+  );
+  if (!apps.length) return null;
+  return (
+    <section aria-labelledby="destinations-title">
+      <div className="heading">
+        <h2 id="destinations-title">App destinations</h2>
+        <p>
+          Chosen in the popup. Forget an app to detect it automatically again.
+        </p>
+      </div>
+      <div className="group">
+        {apps.map(([bundle, o]) => (
+          <Row
+            key={bundle}
+            title={o.app || bundle}
+            desc={isProfile(o.profile) ? profileNames[o.profile] : o.profile}
+          >
+            <button
+              className="push"
+              aria-label={`Forget ${o.app || bundle}`}
+              onClick={() => configure("forget", bundle)}
+            >
+              Forget
+            </button>
+          </Row>
+        ))}
+      </div>
+    </section>
+  );
+}
+export function Preferences() {
+  const [s, set] = useState<Settings>();
+  const [error, fail] = useState("");
+  const [custom, setCustom] = useState(false);
+  const [model, setModel] = useState("");
+  // Remounts the credits row when the key changes, so it shows the new key's
+  // balance (or nothing, if showing credits is off).
+  const [keyChanges, keyChanged] = useState(0);
+  useEffect(() => {
+    const refresh = () => {
+      getSettings()
+        .then(set)
+        .catch((e) => fail(String(e)));
+    };
+    refresh();
+    const unlisten = onRefresh(refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      void unlisten.then((f) => f());
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+  const configure: Configure = async (action, value = "") => {
+    fail("");
+    try {
+      set(await save(action, value));
+      setCustom(false);
+      if (action === "key" || action === "remove") keyChanged((n) => n + 1);
+      return true;
+    } catch (e) {
+      fail(String(e));
+      return false;
+    }
+  };
+  const setup = s && !s.onboarded;
+  useEffect(() => {
+    if (setup === undefined) return;
+    try {
+      void getCurrentWindow()
+        .setTitle(setup && !windows ? "" : "Spellcraft Settings")
+        .catch(() => {});
+    } catch {
+      // Outside Tauri there is no native window to title.
+    }
+  }, [setup]);
+  if (!s)
+    return (
+      <main className="waiting">
+        <Wordmark />
+        {error || "Opening…"}
+      </main>
+    );
+  const key = (
+    <Row
+      icon={KeyRound}
+      title="OpenRouter API key"
+      desc={
+        s.connected ? (
+          windows ? (
+            "Saved in Windows Credential Manager."
+          ) : (
+            "Saved in your Keychain."
+          )
+        ) : (
+          <>
+            Rewrites use your OpenRouter credits.{" "}
+            <button className="link" onClick={() => configure("keys")}>
+              Get a key
+            </button>
+          </>
+        )
+      }
+    >
+      {s.connected && (
+        <button className="push" onClick={() => configure("remove")}>
+          Remove
+        </button>
+      )}
+      <button className="push" onClick={() => configure("key")}>
+        {s.connected
+          ? windows
+            ? "Change key…"
+            : "Change Key…"
+          : windows
+            ? "Add API key…"
+            : "Add API Key…"}
+      </button>
+    </Row>
+  );
+  const access = !windows && (
+    <Row
+      icon={Accessibility}
+      title="Accessibility access"
+      desc={
+        s.access
+          ? "Spellcraft can read and replace selected text."
+          : "Allow Spellcraft to read and replace selected text."
+      }
+    >
+      {s.access ? (
+        <span className="status">
+          <CheckCircle2 size={14} />
+          Allowed
+        </span>
+      ) : (
+        <button className="push" onClick={() => configure("access")}>
+          Grant Access…
+        </button>
+      )}
+    </Row>
+  );
+  const shortcut = (
+    <Row
+      icon={Keyboard}
+      title="Keyboard shortcut"
+      desc={
+        s.registered ? (
+          "Click the keys to record a different shortcut."
+        ) : (
+          <span className="danger">
+            This shortcut is in use. Click it to record another.
+          </span>
+        )
+      }
+    >
+      <Shortcut settings={s} configure={configure} />
+    </Row>
+  );
+  const modelRow = (
+    <Row icon={Cpu} title="Model" desc="Used for every rewrite.">
+      {custom ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void configure("model", model.trim());
+          }}
+        >
+          <input
+            autoFocus
+            required
+            placeholder="provider/model"
+            aria-label="Model identifier"
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+          />
+          <button className="push">Save</button>
+          <button
+            type="button"
+            className="push"
+            onClick={() => setCustom(false)}
+          >
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <select
+          value={s.model}
+          aria-label="AI model"
+          onChange={(e) => {
+            if (e.target.value === "custom") {
+              setCustom(true);
+              setModel("");
+            } else void configure("model", e.target.value);
+          }}
+        >
+          {Object.entries(models).map(([id, name]) => (
+            <option value={id} key={id}>
+              {name}
+            </option>
+          ))}
+          {!(s.model in models) && <option value={s.model}>{s.model}</option>}
+          <option value="custom">
+            {windows ? "Custom model…" : "Custom Model…"}
+          </option>
+        </select>
+      )}
+    </Row>
+  );
+  return (
+    <main className={setup ? "setup" : "preferences"}>
+      <header data-tauri-drag-region>
+        {setup && (
+          <>
+            <img src={logo} alt="" />
+            <h1>Set up Spellcraft</h1>
+            <p>
+              Select a draft and press your shortcut. Review the rewrite before
+              you copy or replace it.
+            </p>
+          </>
+        )}
+      </header>
+      <div className="form">
+        {setup ? (
+          <>
+            <div className="group">
+              {key}
+              {access}
+              {shortcut}
+            </div>
+            {windows && (
+              <section className="example">
+                <h2 className="group-title">Example rewrite</h2>
+                <dl>
+                  <dt>Draft</dt>
+                  <dd>compare these two plans</dd>
+                  <dt>Clarify</dt>
+                  <dd>
+                    Compare the two plans side by side. Highlight differences in
+                    cost, features, and limits.
+                  </dd>
+                </dl>
+              </section>
+            )}
+          </>
+        ) : (
+          <>
+            <section>
+              <h2 className="group-title">Rewriting</h2>
+              <div className="group">
+                {key}
+                {s.connected && (
+                  <CreditsRow
+                    key={keyChanges}
+                    on={s.credits}
+                    save={(on) => configure("credits", String(on))}
+                    fail={fail}
+                  />
+                )}
+                {modelRow}
+                <Row
+                  icon={MessageCircleQuestionMark}
+                  title="Clarifying questions"
+                  desc="Offers one-click answers when a prompt leaves something open."
+                >
+                  <Toggle
+                    label="Clarifying questions"
+                    checked={s.gaps}
+                    toggle={() => configure("gaps", String(!s.gaps))}
+                  />
+                </Row>
+              </div>
+            </section>
+            <section>
+              <h2 className="group-title">
+                {windows ? "Shortcuts and startup" : "Shortcuts and Startup"}
+              </h2>
+              <div className="group">
+                {access}
+                {shortcut}
+                {!windows && (
+                  <Row
+                    icon={MousePointer2}
+                    title="Floating Enhance button"
+                    desc={
+                      s.floating && !s.access
+                        ? "Grant Accessibility access to use this."
+                        : "Shows a button next to selected text in supported apps."
+                    }
+                  >
+                    <Toggle
+                      label="Floating Enhance button"
+                      checked={s.floating}
+                      toggle={() => configure("floating", String(!s.floating))}
+                    />
+                  </Row>
+                )}
+                <Row
+                  icon={Power}
+                  title="Launch at login"
+                  desc={
+                    windows
+                      ? "Keeps Spellcraft in the system tray after you sign in."
+                      : "Keeps Spellcraft in the menu bar after you sign in."
+                  }
+                >
+                  <Toggle
+                    label="Launch at login"
+                    checked={s.login}
+                    toggle={() => configure("login", String(!s.login))}
+                  />
+                </Row>
+              </div>
+            </section>
+            <Spellbook settings={s} configure={configure} />
+            <Destinations settings={s} configure={configure} />
+          </>
+        )}
+      </div>
+      <footer>
+        {error ? (
+          <span className="note danger" role="alert">
+            <CircleAlert size={14} />
+            {error}
+            <button
+              className="icon"
+              aria-label="Dismiss error"
+              onClick={() => fail("")}
+            >
+              <X size={14} />
+            </button>
+          </span>
+        ) : (
+          <span className="note">
+            {setup ? <ShieldCheck size={14} /> : <LockKeyhole size={14} />}
+            {setup
+              ? "Your prompt goes to OpenRouter. Spellcraft keeps no prompt history."
+              : "Settings are saved on this device."}
+          </span>
+        )}
+        {setup ? (
+          <button className="push default" onClick={() => configure("finish")}>
+            {s.connected
+              ? windows
+                ? "Finish setup"
+                : "Finish Setup"
+              : "Continue to Settings"}
+          </button>
+        ) : (
+          <button className="push" onClick={() => void newPrompt()}>
+            {windows ? "New prompt…" : "New Prompt…"}
+          </button>
+        )}
+      </footer>
+    </main>
+  );
+}

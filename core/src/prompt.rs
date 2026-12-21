@@ -1,6 +1,7 @@
 //! Builds the rewrite request. Pure: no Tauri, network or platform code, so the
-//! eval harness in `evals/` can include this file and send exactly what the app sends.
-//! Only `serde` and `serde_json` may be used here.
+//! eval harness in `evals/` sends exactly what the app sends. The crate's
+//! Cargo.toml enforces that: only `serde` and `serde_json` (plus `ts-rs` behind
+//! the `ts` feature, for the app's TypeScript bindings).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,6 +10,7 @@ use serde_json::{json, Value};
 #[derive(
     Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default, Hash, PartialOrd, Ord,
 )]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     #[default]
@@ -21,6 +23,7 @@ pub enum Profile {
 
 /// How much the rewrite may add.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Polish,
@@ -42,6 +45,7 @@ impl Mode {
 
 /// An answer the user gave to one of the model's open questions.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Clarification {
     pub label: String,
     pub answer: String,
@@ -49,6 +53,7 @@ pub struct Clarification {
 
 /// An open question the model raised, with suggested answers.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Gap {
     pub label: String,
     pub options: Vec<String>,

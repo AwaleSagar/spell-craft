@@ -1,0 +1,83 @@
+// Every call from the webview into the Rust side goes through this module.
+// The types come from src/bindings/, generated from the Rust types
+// (`UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml`).
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { Clarification } from "./bindings/Clarification";
+import type { Credits } from "./bindings/Credits";
+import type { Gap } from "./bindings/Gap";
+import type { Mode } from "./bindings/Mode";
+import type { Profile } from "./bindings/Profile";
+import type { Settings } from "./bindings/Settings";
+import type { View } from "./bindings/View";
+import { isMode, isProfile } from "./domain";
+
+export type { Clarification, Credits, Gap, Mode, Profile, Settings, View };
+
+/** Changes the Settings window can make (`PreferenceChange` in commands.rs). */
+export type SettingAction =
+  | "access"
+  | "keys"
+  | "key"
+  | "remove"
+  | "model"
+  | "shortcut"
+  | "login"
+  | "floating"
+  | "finish"
+  | "gaps"
+  | "credits"
+  | "spellbook"
+  | "forget"
+  | `note.${Exclude<Profile, "general">}`;
+
+/** What the popup can ask for (`Action` in session.rs). */
+export type PopupAction =
+  | "dismiss"
+  | "settings"
+  | "check"
+  | "send"
+  | "retry"
+  | "mode"
+  | "profile"
+  | "clarify"
+  | "copy"
+  | "replace"
+  | "swap";
+
+// A popup view arrives as an event payload. Fill anything missing so a
+// malformed or partial payload cannot break rendering.
+const decodeView = (v: Partial<View>): View => ({
+  id: v.id ?? 0,
+  revision: v.revision ?? 0,
+  phase: v.phase ?? "",
+  text: v.text ?? "",
+  error: v.error ?? "",
+  replace: v.replace ?? false,
+  lost: v.lost ?? false,
+  manual: v.manual ?? false,
+  original: v.original ?? "",
+  profile: isProfile(v.profile) ? v.profile : "general",
+  mode: isMode(v.mode) ? v.mode : "clarify",
+  gaps: Array.isArray(v.gaps) ? v.gaps : [],
+  clarifications: Array.isArray(v.clarifications) ? v.clarifications : [],
+  app: v.app ?? "",
+});
+
+export const getSettings = () => invoke<Settings>("settings");
+export const configure = (action: SettingAction, value = "") =>
+  invoke<Settings>("configure", { action, value });
+export const getCredits = () => invoke<Credits>("credits");
+export const getStatus = () => invoke<View>("status").then(decodeView);
+export const act = (id: number | undefined, action: PopupAction, value = "") =>
+  invoke<void>("act", { action, id, value });
+export const newPrompt = () => invoke<void>("manual");
+export const accentColors = () =>
+  invoke<[string, string] | null>("accent_colors");
+
+/** The popup's view changed. */
+export const onRewrite = (handler: (v: View) => void): Promise<UnlistenFn> =>
+  listen<View>("rewrite", (e) => handler(decodeView(e.payload)));
+/** The Settings window was shown again. */
+export const onRefresh = (handler: () => void): Promise<UnlistenFn> =>
+  listen("refresh", handler);

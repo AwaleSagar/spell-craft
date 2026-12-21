@@ -1,11 +1,11 @@
 # Spellcraft evals
 
-A regression check for the rewrite prompt. Every change to `src-tauri/src/prompt.rs`
+A regression check for the rewrite prompt. Every change to `core/src/prompt.rs`
 (system prompt, modes, profiles, Spellbook, gaps) should come with an eval delta.
 
-The harness is a standalone Rust crate. It includes the app's request builder directly
-(`#[path = "../../src-tauri/src/prompt.rs"] mod prompt;`), so each case sends exactly the
-body the app sends, built by `prompt::payload`. The one addition is
+The harness is a standalone Rust crate. It depends on the app's `spellcraft-core` crate
+(`core/`), so each case sends exactly the body the app sends, built by `prompt::payload`,
+and reads the response stream with the app's own parser (`spellcraft_core::sse`). The one addition is
 `"usage": {"include": true}`, so OpenRouter reports the cost of each call.
 
 ## Run it
@@ -178,5 +178,5 @@ cargo clippy --manifest-path evals/Cargo.toml --all-targets -- -D warnings
 
 The tests run offline. They check that the case file parses, judge-reply parsing, the
 budget stop, streaming and JSON response parsing, the per-case flow against a fake backend,
-aggregation and baseline diffs. The tests in `prompt.rs` run here too, because the crate
-includes that file.
+aggregation and baseline diffs. The tests for `prompt.rs` and the stream parser live in
+`core/` and run with `cargo test --manifest-path core/Cargo.toml`.

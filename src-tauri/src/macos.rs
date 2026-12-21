@@ -1,6 +1,15 @@
-use super::{parse_context, Context};
-use std::ffi::{c_char, c_void, CStr, CString};
-use tauri::WebviewWindow;
+//! macOS adapter for `desktop::Desktop`: Accessibility, Keychain and native
+//! panels, implemented in `mac.m`. All AppKit and AX calls run on the main thread.
+
+use crate::desktop::{parse_context, Capture, Desktop, DesktopEvent, Events, ReplaceOutcome};
+use std::{
+    ffi::{c_char, c_void, CStr, CString},
+    sync::{Arc, OnceLock},
+};
+use tauri::{tray::TrayIconBuilder, AppHandle, WebviewWindow, Wry};
+
+pub const DEFAULT_SHORTCUT: &str = "Command+Shift+E";
+pub const NEW_PROMPT_LABEL: &str = "New Prompt…";
 
 extern "C" {
     fn sc_setup(trigger: extern "C" fn(), lost: extern "C" fn());
@@ -15,10 +24,18 @@ extern "C" {
     fn sc_replace(text: *const c_char) -> i32;
     fn sc_copy(text: *const c_char) -> bool;
     fn sc_key() -> *mut c_char;
-    fn sc_manage_key(remove: bool) -> i32;
+    fn sc_has_key() -> bool;
+    fn sc_ask_key() -> *mut c_char;
+    fn sc_confirm_remove_key() -> bool;
+    fn sc_store_key(key: *const c_char) -> bool;
+    fn sc_delete_key() -> bool;
     fn sc_link(key: bool);
     fn free(ptr: *mut c_void);
 }
+
+// sc_replace results, as defined by the enum in mac.m.
+const SC_REPLACED: i32 = 1;
+const SC_UNCONFIRMED: i32 = 2;
 
 // Native strings are strdup allocations, consumed exactly once.
 unsafe fn take(ptr: *mut c_char) -> Option<String> {
@@ -29,63 +46,124 @@ unsafe fn take(ptr: *mut c_char) -> Option<String> {
     free(ptr.cast());
     Some(s)
 }
-pub fn read_key() -> Option<String> {
-    unsafe { take(sc_key()) }
+
+// mac.m calls back through plain C function pointers, which cannot capture, so
+// the app's event handler is kept here.
+static EVENTS: OnceLock<Events> = OnceLock::new();
+extern "C" fn on_activate() {
+    if let Some(events) = EVENTS.get() {
+        events(DesktopEvent::Activate)
+    }
+}
+extern "C" fn on_lost() {
+    if let Some(events) = EVENTS.get() {
+        events(DesktopEvent::Invalidate)
+    }
 }
 
-pub fn setup(floating: bool) {
-    unsafe {
-        sc_setup(super::activate, super::invalidate);
-        sc_observe(floating)
-    }
+pub struct Mac;
+
+pub fn adapter() -> Arc<dyn Desktop> {
+    Arc::new(Mac)
 }
-pub fn observe(enabled: bool) {
-    unsafe { sc_observe(enabled) }
-}
-pub fn request_access(floating: bool) {
-    unsafe {
-        if !sc_trusted(true) {
-            sc_link(false)
+
+impl Desktop for Mac {
+    fn setup(&self, app: &AppHandle, floating: bool, events: Events) {
+        if EVENTS.set(events).is_err() {
+            log::warn!("The macOS adapter was set up twice");
         }
-        sc_observe(floating)
+        // A menu-bar app: no Dock icon.
+        crate::ui::check(
+            "set the activation policy",
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory),
+        );
+        unsafe {
+            sc_setup(on_activate, on_lost);
+            sc_observe(floating)
+        }
     }
-}
-pub fn trusted() -> bool {
-    unsafe { sc_trusted(false) }
-}
-pub fn active() -> bool {
-    unsafe { sc_active() }
-}
-pub fn keys() {
-    unsafe { sc_link(true) }
-}
-pub fn manage_key(remove: bool) -> i32 {
-    unsafe { sc_manage_key(remove) }
-}
-pub fn position(w: &WebviewWindow) {
-    if let Ok(ptr) = w.ns_window() {
-        unsafe { sc_position(ptr) }
+    fn tray_icon(&self, tray: TrayIconBuilder<Wry>) -> tauri::Result<TrayIconBuilder<Wry>> {
+        Ok(
+            tray.icon_templated(tauri::image::Image::from_bytes(include_bytes!(
+                "../icons/tray.png"
+            ))?),
+        )
     }
-}
-pub fn clear() {
-    unsafe { sc_clear() }
-}
-pub fn capture(button: bool) -> Option<(String, Context, bool)> {
-    unsafe {
-        let text = take(sc_capture(button))?;
-        let replace = sc_valid(true);
-        let context = take(sc_context())
-            .map(|raw| parse_context(&raw))
-            .unwrap_or_default();
-        Some((text, context, replace))
+    fn accessibility(&self) -> bool {
+        unsafe { sc_trusted(false) }
     }
-}
-pub fn valid() -> bool {
-    unsafe { sc_valid(false) }
-}
-pub fn copy(text: &str) -> bool {
-    CString::new(text).is_ok_and(|s| unsafe { sc_copy(s.as_ptr()) })
-}
-pub fn replace(text: &str) -> i32 {
-    CString::new(text).map_or(0, |s| unsafe { sc_replace(s.as_ptr()) })
+    fn request_access(&self, floating: bool) {
+        unsafe {
+            if !sc_trusted(true) {
+                sc_link(false)
+            }
+            sc_observe(floating)
+        }
+    }
+    fn supports_floating(&self) -> bool {
+        true
+    }
+    fn observe(&self, enabled: bool) {
+        unsafe { sc_observe(enabled) }
+    }
+    fn active(&self) -> bool {
+        unsafe { sc_active() }
+    }
+    fn position(&self, popup: &WebviewWindow) {
+        if let Ok(ptr) = popup.ns_window() {
+            unsafe { sc_position(ptr) }
+        }
+    }
+    fn open_key_page(&self) {
+        unsafe { sc_link(true) }
+    }
+    fn has_key(&self) -> bool {
+        unsafe { sc_has_key() }
+    }
+    fn read_key(&self) -> Option<String> {
+        unsafe { take(sc_key()) }
+    }
+    fn ask_key(&self) -> Option<String> {
+        unsafe { take(sc_ask_key()) }
+    }
+    fn confirm_remove_key(&self) -> bool {
+        unsafe { sc_confirm_remove_key() }
+    }
+    fn store_key(&self, key: &str) -> bool {
+        CString::new(key).is_ok_and(|k| unsafe { sc_store_key(k.as_ptr()) })
+    }
+    fn delete_key(&self) -> bool {
+        unsafe { sc_delete_key() }
+    }
+    fn capture(&self, button: bool) -> Option<Capture> {
+        unsafe {
+            let text = take(sc_capture(button))?;
+            let writable = sc_valid(true);
+            let context = take(sc_context())
+                .map(|raw| parse_context(&raw))
+                .unwrap_or_default();
+            Some(Capture {
+                text,
+                context,
+                writable,
+            })
+        }
+    }
+    fn valid(&self) -> bool {
+        unsafe { sc_valid(false) }
+    }
+    fn clear(&self) {
+        unsafe { sc_clear() }
+    }
+    fn copy(&self, text: &str) -> bool {
+        CString::new(text).is_ok_and(|s| unsafe { sc_copy(s.as_ptr()) })
+    }
+    fn replace(&self, text: &str) -> ReplaceOutcome {
+        let code = CString::new(text).map_or(0, |s| unsafe { sc_replace(s.as_ptr()) });
+        match code {
+            SC_REPLACED => ReplaceOutcome::Replaced,
+            SC_UNCONFIRMED => ReplaceOutcome::Unconfirmed,
+            _ => ReplaceOutcome::NotReplaced,
+        }
+    }
 }

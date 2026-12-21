@@ -1,0 +1,334 @@
+//! The Tauri commands: a thin adapter from the webview to the deep modules.
+//! Each command checks which window called it, turns its strings into typed
+//! values, and delegates. The TypeScript types for what these return are
+//! generated into `src/bindings/` (see the test at the bottom).
+
+use crate::credentials;
+use crate::desktop::Desktop;
+use crate::openrouter::{Credits, OpenRouter};
+use crate::preferences::{check_model, check_note, Preferences, Prefs};
+use crate::session::{parse_name, Action, Effect, Rewrites, Trigger, View};
+use crate::ui::{self, MAIN, POPUP};
+use serde::Serialize;
+use spellcraft_core::prompt::Profile;
+use std::sync::Arc;
+use tauri::{AppHandle, State, WebviewWindow};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+use ts_rs::TS;
+
+pub struct AppState {
+    pub desktop: Arc<dyn Desktop>,
+    pub prefs: Arc<Preferences>,
+    pub rewrites: Arc<Rewrites>,
+    pub openrouter: Arc<OpenRouter>,
+}
+
+/// What the Settings window shows: the saved preferences plus live system state.
+#[derive(Serialize, TS)]
+pub struct Settings {
+    #[serde(flatten)]
+    prefs: Prefs,
+    /// A key is saved in the keychain.
+    connected: bool,
+    /// Accessibility access is granted.
+    access: bool,
+    /// Launch at login is on.
+    login: bool,
+    /// The saved shortcut is registered.
+    registered: bool,
+}
+
+fn current(app: &AppHandle, state: &AppState) -> Settings {
+    let prefs = state.prefs.get();
+    let registered = app.global_shortcut().is_registered(prefs.shortcut.as_str());
+    Settings {
+        prefs,
+        connected: state.desktop.has_key(),
+        access: state.desktop.accessibility(),
+        login: app.autolaunch().is_enabled().unwrap_or(false),
+        registered,
+    }
+}
+
+/// A change from the Settings window.
+#[derive(Debug, PartialEq)]
+enum PreferenceChange {
+    Access,
+    OpenKeyPage,
+    AddKey,
+    RemoveKey,
+    Model(String),
+    Shortcut(String),
+    Login(bool),
+    Floating(bool),
+    Finish,
+    Gaps(bool),
+    Credits(bool),
+    Spellbook(String),
+    Forget(String),
+    Note(Profile, String),
+}
+
+impl PreferenceChange {
+    fn parse(action: &str, value: String) -> Result<Self, String> {
+        let on = value == "true";
+        Ok(match action {
+            "access" => Self::Access,
+            "keys" => Self::OpenKeyPage,
+            "key" => Self::AddKey,
+            "remove" => Self::RemoveKey,
+            "model" => Self::Model(value),
+            "shortcut" => Self::Shortcut(value),
+            "login" => Self::Login(on),
+            "floating" => Self::Floating(on),
+            "finish" => Self::Finish,
+            "gaps" => Self::Gaps(on),
+            "credits" => Self::Credits(on),
+            "spellbook" => Self::Spellbook(value),
+            "forget" => Self::Forget(value),
+            _ => match action.strip_prefix("note.").and_then(parse_name::<Profile>) {
+                Some(profile) => Self::Note(profile, value),
+                None => return Err("Unknown setting.".into()),
+            },
+        })
+    }
+}
+
+#[tauri::command]
+pub fn settings(app: AppHandle, state: State<AppState>) -> Settings {
+    current(&app, &state)
+}
+
+#[tauri::command]
+pub fn configure(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+    action: String,
+    value: String,
+) -> Result<Settings, String> {
+    if window.label() != MAIN {
+        return Err("Open Settings to make changes.".into());
+    }
+    let prefs = &state.prefs;
+    match PreferenceChange::parse(&action, value)? {
+        PreferenceChange::Access => state.desktop.request_access(prefs.read(|p| p.floating)),
+        PreferenceChange::OpenKeyPage => state.desktop.open_key_page(),
+        // The key dialogs are modal: never hold a lock across them.
+        PreferenceChange::AddKey => {
+            credentials::add_key(&*state.desktop)?;
+        }
+        PreferenceChange::RemoveKey => {
+            credentials::remove_key(&*state.desktop)?;
+        }
+        PreferenceChange::Model(model) => {
+            check_model(&model)?;
+            prefs.update(|p| {
+                p.model = model;
+                Ok(())
+            })?
+        }
+        PreferenceChange::Shortcut(value) => {
+            let next = value
+                .parse::<Shortcut>()
+                .map_err(|_| "Invalid keyboard shortcut.")?;
+            if next.mods.is_empty() {
+                return Err("Include a modifier key.".into());
+            }
+            let shortcuts = app.global_shortcut();
+            prefs.update_then(
+                |p| {
+                    p.shortcut = value;
+                    Ok(())
+                },
+                // Saved first; registered only once the save worked.
+                |old, _| {
+                    if !shortcuts.is_registered(next) {
+                        shortcuts
+                            .register(next)
+                            .map_err(|_| "That shortcut is unavailable. Try another.")?;
+                        ui::check(
+                            "release the old shortcut",
+                            shortcuts.unregister(old.shortcut.as_str()),
+                        );
+                    }
+                    Ok(())
+                },
+            )?
+        }
+        PreferenceChange::Login(on) => {
+            let manager = app.autolaunch();
+            if on {
+                manager.enable()
+            } else {
+                manager.disable()
+            }
+            .map_err(|e| {
+                log::warn!("Could not change launch at login: {e}");
+                "Could not change the launch at login setting."
+            })?;
+        }
+        PreferenceChange::Floating(on) => {
+            if !state.desktop.supports_floating() {
+                return Err("The floating button isn’t available on this platform.".into());
+            }
+            prefs.update(|p| {
+                p.floating = on;
+                Ok(())
+            })?;
+            state.desktop.observe(on);
+        }
+        PreferenceChange::Finish => prefs.update(|p| {
+            p.onboarded = true;
+            Ok(())
+        })?,
+        PreferenceChange::Gaps(on) => prefs.update(|p| {
+            p.gaps = on;
+            Ok(())
+        })?,
+        PreferenceChange::Credits(on) => prefs.update(|p| {
+            p.credits = on;
+            Ok(())
+        })?,
+        PreferenceChange::Spellbook(text) => {
+            check_note(&text)?;
+            prefs.update(|p| {
+                p.spellbook = text;
+                Ok(())
+            })?
+        }
+        PreferenceChange::Forget(bundle) => prefs.update(|p| {
+            p.overrides.remove(&bundle);
+            Ok(())
+        })?,
+        PreferenceChange::Note(profile, text) => {
+            check_note(&text)?;
+            prefs.update(|p| {
+                if text.trim().is_empty() {
+                    p.notes.remove(&profile);
+                } else {
+                    p.notes.insert(profile, text);
+                }
+                Ok(())
+            })?
+        }
+    }
+    Ok(current(&app, &state))
+}
+
+#[tauri::command]
+pub async fn credits(window: WebviewWindow, state: State<'_, AppState>) -> Result<Credits, String> {
+    if window.label() != MAIN {
+        return Err("Open Settings to see your credits.".into());
+    }
+    let desktop = state.desktop.clone();
+    let key = tauri::async_runtime::spawn_blocking(move || desktop.read_key())
+        .await
+        .ok()
+        .flatten()
+        .ok_or("Add an OpenRouter key in Settings to see your credits.")?;
+    state.openrouter.credits(&key).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn status(state: State<AppState>) -> View {
+    state.rewrites.view()
+}
+
+#[tauri::command]
+pub fn act(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+    id: u32,
+    action: String,
+    value: String,
+) -> Result<(), String> {
+    if window.label() != POPUP {
+        return Err("Only the popup can do that.".into());
+    }
+    let action = Action::parse(&action, value)?;
+    match state.rewrites.apply(id, action)? {
+        Effect::None => (),
+        Effect::HidePopup => ui::hide_popup(&app),
+        Effect::ShowSettings => ui::show_settings(&app),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn manual(app: AppHandle) {
+    ui::open_popup(&app, Trigger::Manual)
+}
+
+#[tauri::command]
+pub fn hide_settings(app: AppHandle) {
+    ui::hide_settings(&app)
+}
+
+/// The user's accent shades, on platforms that have them; null elsewhere.
+#[tauri::command]
+pub fn accent_colors(state: State<AppState>) -> Option<[String; 2]> {
+    state.desktop.accent_colors()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::Path};
+
+    #[test]
+    fn preference_changes_parse() {
+        let p = |a: &str, v: &str| PreferenceChange::parse(a, v.into());
+        assert_eq!(p("gaps", "false"), Ok(PreferenceChange::Gaps(false)));
+        assert_eq!(p("login", "true"), Ok(PreferenceChange::Login(true)));
+        assert_eq!(
+            p("note.coding", "Rust"),
+            Ok(PreferenceChange::Note(Profile::Coding, "Rust".into()))
+        );
+        assert_eq!(p("key", ""), Ok(PreferenceChange::AddKey));
+        assert!(p("note.robot", "x").is_err());
+        assert_eq!(p("connected", "true"), Err("Unknown setting.".into()));
+    }
+
+    /// The TypeScript types in `src/bindings/` must match the Rust types the
+    /// commands return. Regenerate them with `UPDATE_BINDINGS=1 cargo test`.
+    #[test]
+    fn typescript_bindings_are_current() {
+        let fresh = crate::preferences::temp_dir("bindings");
+        let cfg = ts_rs::Config::new().with_out_dir(&fresh);
+        Settings::export_all(&cfg).unwrap();
+        View::export_all(&cfg).unwrap();
+        Credits::export_all(&cfg).unwrap();
+        let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/bindings");
+        let files = |dir: &Path| -> Vec<(String, String)> {
+            let mut out: Vec<_> = fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            (name, fs::read_to_string(e.path()).unwrap_or_default())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.sort();
+            out
+        };
+        let generated = files(&fresh);
+        if std::env::var_os("UPDATE_BINDINGS").is_some() {
+            let _ = fs::remove_dir_all(&committed);
+            fs::create_dir_all(&committed).unwrap();
+            for (name, text) in &generated {
+                fs::write(committed.join(name), text).unwrap();
+            }
+        }
+        assert_eq!(
+            files(&committed),
+            generated,
+            "src/bindings is out of date. Run: UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml"
+        );
+    }
+}

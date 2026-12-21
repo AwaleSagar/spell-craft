@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS (app, core, evals, Windows cross-check)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            core -> target
+            evals -> target
+      - run: npm ci
+      - name: Type-check and build the UI
+        run: npm run build
+      - name: Check UI formatting
+        run: npx prettier --check "src/**/*.{ts,tsx,css}" tests
+      - run: npx playwright install chromium --only-shell
+      - name: UI tests
+        run: npm test
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --check --manifest-path core/Cargo.toml
+          cargo fmt --check --manifest-path src-tauri/Cargo.toml
+      - name: Core tests (prompt and stream rules)
+        run: cargo test --manifest-path core/Cargo.toml --all-features
+      - name: App tests (includes the TypeScript bindings check)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Clippy (macOS)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy (Windows target, checked from macOS)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Eval harness tests and clippy
+        run: |
+          cargo test --manifest-path evals/Cargo.toml
+          cargo clippy --manifest-path evals/Cargo.toml --all-targets -- -D warnings
+      - name: Eval dry run (no network, no cost)
+        run: npm run eval -- --dry-run
+
+  windows:
+    name: Windows (app tests against real Win32 edit controls)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      # The app embeds the built UI at compile time.
+      - run: npm run build
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

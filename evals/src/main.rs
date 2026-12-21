@@ -1,8 +1,6 @@
 //! Spellcraft regression evals. See evals/README.md.
 
-#[allow(dead_code)]
-#[path = "../../src-tauri/src/prompt.rs"]
-mod prompt;
+use spellcraft_core::prompt;
 
 mod budget;
 mod cases;
@@ -18,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The app's default model (`Prefs` default in src-tauri/src/main.rs).
+/// The app's default model (`Prefs` default in src-tauri/src/preferences.rs).
 const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 /// A strong judge from a different vendor than the default rewrite model.
 const DEFAULT_JUDGE: &str = "anthropic/claude-sonnet-5.5";

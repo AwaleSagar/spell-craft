@@ -756,12 +756,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "spellcraft-core"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "spellcraft-evals"
 version = "0.1.0"
 dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "spellcraft-core",
 ]
 
 [[package]]

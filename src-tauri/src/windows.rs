@@ -1,13 +1,15 @@
-//! Windows desktop bridge. Only Win32 edit controls with a readable selection
-//! are write targets. UI Automation selections are input-only.
-use super::{Context, APP, REPLACED, UNCONFIRMED};
+//! Windows adapter for `desktop::Desktop`. Only Win32 edit controls with a
+//! readable selection are write targets. UI Automation selections are input-only.
+use crate::desktop::{Capture, Context, Desktop, Events, ReplaceOutcome};
+use crate::locks::Lock;
+use crate::ui::{MAIN, POPUP};
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tauri::{PhysicalPosition, WebviewWindow};
+use tauri::{tray::TrayIconBuilder, AppHandle, Manager, PhysicalPosition, WebviewWindow, Wry};
 use windows::Win32::{System::Com::*, UI::Accessibility::*};
 use windows_sys::{
     core::w,
@@ -23,9 +25,76 @@ use windows_sys::{
     },
 };
 
+pub const DEFAULT_SHORTCUT: &str = "Control+Shift+E";
+pub const NEW_PROMPT_LABEL: &str = "New prompt…";
+
+// Dialogs need an owner window and the clipboard needs our popup's handle.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+pub struct Win;
+
+pub fn adapter() -> Arc<dyn Desktop> {
+    Arc::new(Win)
+}
+
+impl Desktop for Win {
+    fn setup(&self, app: &AppHandle, _floating: bool, _events: Events) {
+        let _ = APP.set(app.clone());
+    }
+    fn tray_icon(&self, tray: TrayIconBuilder<Wry>) -> tauri::Result<TrayIconBuilder<Wry>> {
+        Ok(tray.icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/32x32.png"
+        ))?))
+    }
+    fn active(&self) -> bool {
+        active()
+    }
+    fn position(&self, popup: &WebviewWindow) {
+        position(popup)
+    }
+    fn accent_colors(&self) -> Option<[String; 2]> {
+        accent_colors()
+    }
+    fn open_key_page(&self) {
+        open_key_page()
+    }
+    fn has_key(&self) -> bool {
+        read_key().is_some()
+    }
+    fn read_key(&self) -> Option<String> {
+        read_key()
+    }
+    fn ask_key(&self) -> Option<String> {
+        ask_key()
+    }
+    fn confirm_remove_key(&self) -> bool {
+        confirm_remove_key()
+    }
+    fn store_key(&self, key: &str) -> bool {
+        save_key(key)
+    }
+    fn delete_key(&self) -> bool {
+        delete_key()
+    }
+    fn capture(&self, _button: bool) -> Option<Capture> {
+        capture()
+    }
+    fn valid(&self) -> bool {
+        valid()
+    }
+    fn clear(&self) {
+        clear()
+    }
+    fn copy(&self, text: &str) -> bool {
+        copy(text)
+    }
+    fn replace(&self, text: &str) -> ReplaceOutcome {
+        replace(text)
+    }
+}
+
 // Use the user's contrasting accent shades for light and dark surfaces.
-#[tauri::command]
-pub fn accent_colors() -> Option<[String; 2]> {
+fn accent_colors() -> Option<[String; 2]> {
     use windows::UI::ViewManagement::{UIColorType, UISettings};
     let settings = UISettings::new().ok()?;
     let hex = |shade| {
@@ -38,17 +107,13 @@ pub fn accent_colors() -> Option<[String; 2]> {
     ])
 }
 
-pub fn trusted() -> bool {
-    true
-}
-pub fn setup(_: bool) {}
-
 fn owner() -> HWND {
     APP.get()
-        .and_then(|a| super::main_window(a).hwnd().ok())
+        .and_then(|a| a.get_webview_window(MAIN))
+        .and_then(|w| w.hwnd().ok())
         .map_or(null_mut(), |h| h.0)
 }
-pub fn keys() {
+fn open_key_page() {
     unsafe {
         ShellExecuteW(
             owner(),
@@ -62,7 +127,7 @@ pub fn keys() {
 }
 
 const TARGET: *const u16 = w!("com.spellcraft.desktop/OpenRouter");
-pub fn read_key() -> Option<String> {
+fn read_key() -> Option<String> {
     unsafe {
         let mut raw = null_mut();
         if CredReadW(TARGET, CRED_TYPE_GENERIC, 0, &mut raw) == 0 {
@@ -96,28 +161,26 @@ fn save_key(key: &str) -> bool {
     unsafe { CredWriteW(&credential, 0) != 0 }
 }
 
-// Only the native password dialog and Rust see the key.
-pub fn manage_key(remove: bool) -> i32 {
+fn confirm_remove_key() -> bool {
+    unsafe {
+        MessageBoxW(
+            owner(),
+            w!("Remove the OpenRouter API key from this PC?"),
+            w!("Spellcraft"),
+            MB_OKCANCEL | MB_DEFBUTTON2,
+        ) == IDOK
+    }
+}
+
+fn delete_key() -> bool {
+    unsafe { CredDeleteW(TARGET, CRED_TYPE_GENERIC, 0) != 0 || GetLastError() == ERROR_NOT_FOUND }
+}
+
+// Only the native password dialog and Rust see the key. Returns the typed
+// text (validated by `credentials`), or None when cancelled or failed.
+fn ask_key() -> Option<String> {
     let hwnd = owner();
     unsafe {
-        if remove {
-            if MessageBoxW(
-                hwnd,
-                w!("Remove the OpenRouter API key from this PC?"),
-                w!("Spellcraft"),
-                MB_OKCANCEL | MB_DEFBUTTON2,
-            ) != IDOK
-            {
-                return 0;
-            }
-            return if CredDeleteW(TARGET, CRED_TYPE_GENERIC, 0) != 0
-                || GetLastError() == ERROR_NOT_FOUND
-            {
-                2
-            } else {
-                -1
-            };
-        }
         let info = CREDUI_INFOW {
             cbSize: size_of::<CREDUI_INFOW>() as u32, hwndParent: hwnd,
             pszCaptionText: w!("Connect Spellcraft to OpenRouter"),
@@ -144,36 +207,33 @@ pub fn manage_key(remove: bool) -> i32 {
                 | CREDUI_FLAGS_DO_NOT_PERSIST
                 | CREDUI_FLAGS_KEEP_USERNAME,
         );
-        if result == ERROR_CANCELLED {
-            return 0;
-        }
         if result != ERROR_SUCCESS {
-            return -1;
+            if result != ERROR_CANCELLED {
+                log::warn!("The credential dialog failed ({result})");
+            }
+            return None;
         }
-        let key = String::from_utf16_lossy(
+        let typed = String::from_utf16_lossy(
             &password[..password
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(password.len())],
         );
-        let key = key.trim();
-        if !key.starts_with("sk-or-") || key.len() < 15 || key.contains(char::is_whitespace) {
-            return -2;
-        }
-        if save_key(key) {
-            1
-        } else {
-            -1
-        }
+        password.fill(0);
+        Some(typed)
     }
 }
 
-pub fn copy(text: &str) -> bool {
+fn copy(text: &str) -> bool {
     if text.contains('\0') {
         return false;
     }
     let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let Some(hwnd) = APP.get().and_then(|a| super::panel(a).hwnd().ok()) else {
+    let Some(hwnd) = APP
+        .get()
+        .and_then(|a| a.get_webview_window(POPUP))
+        .and_then(|w| w.hwnd().ok())
+    else {
         return false;
     };
     unsafe {
@@ -202,7 +262,7 @@ pub fn copy(text: &str) -> bool {
     }
 }
 
-pub fn position(w: &WebviewWindow) {
+fn position(w: &WebviewWindow) {
     let Ok(p) = w.cursor_position() else {
         return;
     };
@@ -229,7 +289,7 @@ fn pid(hwnd: HWND) -> u32 {
     }
     id
 }
-pub fn active() -> bool {
+fn active() -> bool {
     pid(unsafe { GetForegroundWindow() }) == std::process::id()
 }
 
@@ -387,10 +447,10 @@ fn selection(process: u32) -> Option<String> {
     rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
 }
 
-pub fn clear() {
-    *TARGET_EDIT.lock().unwrap() = None;
+fn clear() {
+    *TARGET_EDIT.guard() = None;
 }
-pub fn capture(_: bool) -> Option<(String, Context, bool)> {
+fn capture() -> Option<Capture> {
     clear();
     let root = unsafe { GetForegroundWindow() };
     let process = pid(root);
@@ -423,8 +483,12 @@ pub fn capture(_: bool) -> Option<(String, Context, bool)> {
         return None;
     }
     let writable = edit.is_some();
-    *TARGET_EDIT.lock().unwrap() = edit;
-    Some((text, ctx, writable))
+    *TARGET_EDIT.guard() = edit;
+    Some(Capture {
+        text,
+        context: ctx,
+        writable,
+    })
 }
 
 fn unchanged(e: &Edit) -> bool {
@@ -443,16 +507,17 @@ fn unchanged(e: &Edit) -> bool {
     };
     target && snapshot(root, field).as_ref() == Some(e)
 }
-pub fn valid() -> bool {
-    TARGET_EDIT.lock().unwrap().as_ref().is_none_or(unchanged)
+fn valid() -> bool {
+    TARGET_EDIT.guard().as_ref().is_none_or(unchanged)
 }
 
-pub fn replace(text: &str) -> i32 {
-    let Some(e) = TARGET_EDIT.lock().unwrap().take() else {
-        return 0;
+fn replace(text: &str) -> ReplaceOutcome {
+    use ReplaceOutcome::*;
+    let Some(e) = TARGET_EDIT.guard().take() else {
+        return NotReplaced;
     };
     if text.contains('\0') || !unchanged(&e) {
-        return 0;
+        return NotReplaced;
     }
     let field = e.field as HWND;
     let (start, end) = if e.start == e.end {
@@ -468,11 +533,11 @@ pub fn replace(text: &str) -> i32 {
     let mut expected = e.text.clone();
     expected.splice(start..end, replacement.iter().copied());
     if expected.len() > 65534 {
-        return 0;
+        return NotReplaced;
     }
     if e.start == e.end {
         if message(field, EM_SETSEL, 0, end as isize).is_none() {
-            return 0;
+            return NotReplaced;
         }
         let selected = Edit {
             start,
@@ -480,20 +545,20 @@ pub fn replace(text: &str) -> i32 {
             ..e.clone()
         };
         if !unchanged(&selected) {
-            return 0;
+            return NotReplaced;
         }
     }
     replacement.push(0);
     if message(field, EM_REPLACESEL, 1, replacement.as_ptr() as isize).is_none() {
-        return UNCONFIRMED;
+        return Unconfirmed;
     }
     if snapshot(e.root as HWND, field).is_some_and(|s| s.text == expected) {
         unsafe {
             SetForegroundWindow(e.root as HWND);
         }
-        REPLACED
+        Replaced
     } else {
-        UNCONFIRMED
+        Unconfirmed
     }
 }
 

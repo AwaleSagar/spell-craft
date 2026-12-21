@@ -13,7 +13,7 @@ static id attr(AXUIElementRef el, NSString *key) {
     return CFBridgingRelease(val);
 }
 
-// sc_replace results; keep in step with REPLACED/UNCONFIRMED in main.rs.
+// sc_replace results; keep in step with SC_REPLACED/SC_UNCONFIRMED in macos.rs.
 enum { SC_NOT_REPLACED = 0, SC_REPLACED = 1, SC_UNCONFIRMED = 2 };
 
 typedef struct {
@@ -688,34 +688,49 @@ char *sc_key(void) {
     return s.length ? strdup(s.UTF8String) : NULL;
 }
 
-// 0 = cancelled, 1 = saved, 2 = removed, negative = error
-int sc_manage_key(bool remove) {
+// Whether a key is saved, without reading (or decrypting) it.
+bool sc_has_key(void) {
+    NSMutableDictionary *q = query().mutableCopy;
+    q[(__bridge id)kSecReturnAttributes] = @YES;
+    CFTypeRef value = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)q, &value);
+    if (value)
+        CFRelease(value);
+    return status == errSecSuccess;
+}
+
+// Shows the secure key dialog. Returns the typed text (validated in Rust), or
+// NULL when cancelled.
+char *sc_ask_key(void) {
     NSAlert *alert = [NSAlert new];
-    alert.messageText = remove ? @"Remove your API key?" : @"Connect OpenRouter";
-    alert.informativeText = remove ? @"Spellcraft will forget the key on this Mac."
-                                   : @"Enter your OpenRouter API key. Spellcraft saves it in macOS "
-                                     @"Keychain and uses it only for requests to OpenRouter.";
+    alert.messageText = @"Connect OpenRouter";
+    alert.informativeText = @"Enter your OpenRouter API key. Spellcraft saves it in macOS "
+                            @"Keychain and uses it only for requests to OpenRouter.";
     NSSecureTextField *input = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 320, 28)];
-    if (!remove) {
-        input.placeholderString = @"sk-or-…";
-        alert.accessoryView = input;
-        alert.window.initialFirstResponder = input;
-    }
-    [alert addButtonWithTitle:remove ? @"Remove" : @"Save key"];
+    input.placeholderString = @"sk-or-…";
+    alert.accessoryView = input;
+    alert.window.initialFirstResponder = input;
+    [alert addButtonWithTitle:@"Save key"];
     [alert addButtonWithTitle:@"Cancel"];
     if ([alert runModal] != NSAlertFirstButtonReturn)
-        return 0;
+        return NULL;
+    return strdup(input.stringValue.UTF8String ?: "");
+}
+
+bool sc_confirm_remove_key(void) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Remove your API key?";
+    alert.informativeText = @"Spellcraft will forget the key on this Mac.";
+    [alert addButtonWithTitle:@"Remove"];
+    [alert addButtonWithTitle:@"Cancel"];
+    return [alert runModal] == NSAlertFirstButtonReturn;
+}
+
+bool sc_store_key(const char *raw) {
+    NSString *key = [NSString stringWithUTF8String:raw];
+    if (!key.length)
+        return false;
     NSDictionary *q = query();
-    if (remove) {
-        OSStatus status = SecItemDelete((__bridge CFDictionaryRef)q);
-        return status == errSecSuccess || status == errSecItemNotFound ? 2 : -1;
-    }
-    NSString *key = [input.stringValue
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (![key hasPrefix:@"sk-or-"] || key.length < 15 ||
-        [key rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location !=
-            NSNotFound)
-        return -2;
     NSDictionary *data = @{(__bridge id)kSecValueData : [key dataUsingEncoding:NSUTF8StringEncoding]};
     OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)data);
     if (status == errSecItemNotFound) {
@@ -723,7 +738,13 @@ int sc_manage_key(bool remove) {
         [add addEntriesFromDictionary:data];
         status = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
     }
-    return status == errSecSuccess ? 1 : -1;
+    return status == errSecSuccess;
+}
+
+// True when no key remains, including when there was none.
+bool sc_delete_key(void) {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query());
+    return status == errSecSuccess || status == errSecItemNotFound;
 }
 
 void sc_link(bool key) {

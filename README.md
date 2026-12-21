@@ -28,7 +28,7 @@ Run the x64 setup executable, open Spellcraft from Start, and enter your OpenRou
 
 ## What leaves the device
 
-Spellcraft sends the selected text (or the focused text box's contents when nothing is selected), or a submitted manual entry, and its rewrite instructions to OpenRouter for the chosen model. The instructions include the chosen destination's rules, any clarifying answers you clicked, and your Spellbook notes for that destination. They never include the app's name, its bundle identifier or the page address, which Spellcraft uses only on the device to pick the destination. Selecting text alone does not start a request. A retry makes another request. The eye beside **Remaining credits** in Settings turns showing your balance on or off, and Spellcraft remembers the choice. While it is on, opening Settings asks OpenRouter for your current balance. It is off by default, and while it is off the balance is never requested or shown. Settings stay local. Keys are stored in macOS Keychain or Windows Credential Manager. The app has no prompt history, analytics service, or Supabase dependency.
+Spellcraft sends the selected text (or the focused text box's contents when nothing is selected), or a submitted manual entry, and its rewrite instructions to OpenRouter for the chosen model. The instructions include the chosen destination's rules, any clarifying answers you clicked, and your Spellbook notes for that destination. They never include the app's name, its bundle identifier or the page address, which Spellcraft uses only on the device to pick the destination. Selecting text alone does not start a request. A retry makes another request. The eye beside **Remaining credits** in Settings turns showing your balance on or off, and Spellcraft remembers the choice. While it is on, opening Settings asks OpenRouter for your current balance. It is off by default, and while it is off the balance is never requested or shown. Settings stay local. Keys are stored in macOS Keychain or Windows Credential Manager. The app has no prompt history, analytics service, or Supabase dependency. Spellcraft keeps a small local log file for troubleshooting (`~/Library/Logs/com.spellcraft.desktop/` on Mac, `%LOCALAPPDATA%\com.spellcraft.desktop\logs\` on Windows). It records events and errors, never prompt text, rewrites or keys. If saved settings cannot be read, Spellcraft keeps the damaged file beside the new one as `preferences.json.damaged-<time>` instead of overwriting it.
 
 On macOS, the optional floating button uses selection metadata. Some apps omit selection notifications or coordinates. The shortcut may still work there. If neither a selection nor the focused text box can be read, the popup opens with an empty text box. To see why, run `log stream --predicate 'subsystem == "com.spellcraft.desktop"'` while pressing the shortcut. Spellcraft logs only the reason and the text length, never the text. Type or paste a prompt, then click **Enhance** or press **⌘Return**.
 
@@ -46,18 +46,28 @@ npm ci
 npm run tauri -- dev
 ```
 
-The Tauri app uses a React and TypeScript interface. Rust manages request state, cancellation, preferences, and OpenRouter. The Objective-C bridge handles Accessibility, Keychain, and native panels. Run these checks from the project directory.
+The Tauri app uses a React and TypeScript interface. In `src-tauri/src/`:
+
+- `session.rs` owns a popup session from Capture through the streamed rewrite to Replace: phases, request ids, cancellation, Retry and the Replace fallbacks.
+- `desktop.rs` is the interface to the operating system. `macos.rs` (with the Objective-C bridge in `mac.m`) and `windows.rs` implement it; tests use an in-memory fake.
+- `preferences.rs` loads, versions and saves `preferences.json`; `credentials.rs` validates and stores the OpenRouter key; `openrouter.rs` streams rewrites and reads credits.
+- `commands.rs` and `ui.rs` are the thin Tauri layer; `main.rs` wires everything together.
+
+`core/` holds the rewrite instructions (`prompt.rs`) and the OpenRouter stream rules (`sse.rs`), shared with the eval harness. The UI calls Rust only through `src/ipc.ts`, whose types in `src/bindings/` are generated from the Rust types. After changing a type the UI receives, run `UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml`; the normal test run fails while they differ. Run these checks from the project directory (CI runs the same ones on every push, see `.github/workflows/ci.yml`).
 
 ```sh
 npm run build
 npx playwright install chromium --only-shell
 npm test
+cargo test --manifest-path core/Cargo.toml --all-features
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+cargo test --manifest-path evals/Cargo.toml
 npm run package
 ```
 
-Before changing the rewrite instructions in [prompt.rs](src-tauri/src/prompt.rs), run the [eval harness](evals/README.md). `npm run eval -- --dry-run` shows the exact requests at no cost. A real run needs `OPENROUTER_API_KEY` and stops at a spending cap.
+Before changing the rewrite instructions in [prompt.rs](core/src/prompt.rs), run the [eval harness](evals/README.md). `npm run eval -- --dry-run` shows the exact requests at no cost. A real run needs `OPENROUTER_API_KEY` and stops at a spending cap.
 
 The package script creates and verifies the local app and disk image under `src-tauri/target/release/bundle/`. Rebuilding an ad hoc signed app may prompt macOS to request permissions again. Keep keys and machine configuration outside the repository.
 
