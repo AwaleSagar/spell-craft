@@ -52,6 +52,10 @@ Tauri 2 gives one codebase for all three platforms, with installers of about 5â€
 | Key storage | `keyring` crate | Save the API key in the OS keychain |
 | HTTP | `reqwest` crate | Streamed calls to OpenRouter |
 
+*Diagram: The Rust core does the work; the API key never reaches the UI (Spellcraft architecture Â· 5 parts)*
+
+Selected text goes from any app into the Rust core, out to OpenRouter, and back through the popup. The key comes only from the OS keychain.
+
 Reference project: Pot (`pot-app/pot-desktop`), an open-source Tauri app with the same select, hotkey and popup flow.
 
 ## OpenRouter integration

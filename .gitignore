@@ -13,3 +13,7 @@ src-tauri/gen/schemas/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Playwright
+test-results/
+playwright-report/
