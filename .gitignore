@@ -1,0 +1,15 @@
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Frontend and Tauri build output
+node_modules/
+dist/
+target/
+src-tauri/gen/schemas/
+
+# Operating system files
+.DS_Store
+Thumbs.db
