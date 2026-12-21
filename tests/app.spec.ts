@@ -12,6 +12,7 @@ test.beforeEach(async ({ page }) => {
       floating: false,
       login: false,
       gaps: true,
+      credits: false,
       spellbook: "",
       notes: {},
       modes: {},
@@ -206,7 +207,7 @@ test("retry, error recovery and replacement target the current request", async (
   ]);
 });
 
-test("remaining credits stay masked until the eye is clicked", async ({
+test("showing credits is a saved setting, off by default", async ({
   page,
 }, info) => {
   await page.goto("/");
@@ -215,8 +216,16 @@ test("remaining credits stay masked until the eye is clicked", async ({
   const value = page.getByLabel("Remaining credits", { exact: true });
   const eye = page.getByRole("button", { name: /credits/ });
   const calls = () => page.evaluate(() => (window as any).creditCalls);
+  const saved = () =>
+    page.evaluate(() =>
+      (window as any).configs
+        .filter((c: any) => c.action === "credits")
+        .map((c: any) => c.value),
+    );
+  const reopen = () =>
+    page.evaluate(() => (window as any).refresh({ payload: null }));
 
-  // Masked by default: the balance is neither shown nor fetched.
+  // Off by default: the balance is neither shown nor fetched.
   await expect(value).toHaveText("••••••");
   await expect(eye).toHaveAccessibleName("Show credits");
   await expect(eye).toHaveAttribute("aria-pressed", "false");
@@ -229,7 +238,7 @@ test("remaining credits stay masked until the eye is clicked", async ({
   );
   await page.screenshot({ path: info.outputPath("credits-masked.png") });
 
-  // Clicking the eye reveals it.
+  // The eye turns the setting on, saves it, and shows the balance.
   await eye.click();
   await expect(value).toHaveText("$17.50");
   await expect(eye).toHaveAccessibleName("Hide credits");
@@ -237,32 +246,52 @@ test("remaining credits stay masked until the eye is clicked", async ({
   await expect(
     page.getByText("Your OpenRouter account balance."),
   ).toBeVisible();
+  expect(await saved()).toEqual(["true"]);
   await page.screenshot({ path: info.outputPath("credits-shown.png") });
 
-  // Clicking again hides it and removes the number from the page.
-  await eye.click();
-  await expect(value).toHaveText("••••••");
-  await expect(eye).toHaveAccessibleName("Show credits");
-  await expect(page.getByText("$17.50")).toHaveCount(0);
-  expect(await page.content()).not.toContain("17.50");
-
-  // Each reveal fetches a fresh balance; a key-only cap is labelled as such.
+  // Reopening Settings keeps it shown, with a fresh balance.
   await page.evaluate(() => {
     (window as any).creditResult = { remaining: 4.2, scope: "key" };
   });
-  await eye.click();
+  await reopen();
   await expect(value).toHaveText("$4.20");
+  await expect(eye).toHaveAccessibleName("Hide credits");
   await expect(
     page.getByText("Left on this key’s spending limit."),
   ).toBeVisible();
   expect(await calls()).toBe(2);
 
-  // Reopening Settings masks it again.
-  await page.evaluate(() => (window as any).refresh({ payload: null }));
+  // If a lookup fails when Settings opens, the error shows, the balance is
+  // masked, and the saved choice stays on.
+  await page.evaluate(() => {
+    (window as any).creditResult = new Error("Cannot reach OpenRouter.");
+  });
+  await reopen();
+  await expect(page.getByRole("alert")).toContainText(
+    "Cannot reach OpenRouter.",
+  );
+  await expect(value).toHaveText("••••••");
+  await expect(eye).toHaveAccessibleName("Hide credits");
+  expect(await saved()).toEqual(["true"]);
+
+  // The eye turns it off again: saved, masked, and gone from the page.
+  await page.evaluate(() => {
+    (window as any).creditResult = { remaining: 17.5, scope: "account" };
+  });
+  await eye.click();
   await expect(value).toHaveText("••••••");
   await expect(eye).toHaveAccessibleName("Show credits");
+  expect(await saved()).toEqual(["true", "false"]);
+  expect(await page.content()).not.toContain("17.50");
+  expect(await page.content()).not.toContain("4.20");
 
-  // A failed lookup keeps it masked and shows the error.
+  // While off, reopening Settings fetches nothing.
+  const before = await calls();
+  await reopen();
+  await expect(value).toHaveText("••••••");
+  expect(await calls()).toBe(before);
+
+  // A reveal that fails shows the error and turns the setting back off.
   await page.evaluate(() => {
     (window as any).creditResult = new Error("Cannot reach OpenRouter.");
   });
@@ -272,6 +301,7 @@ test("remaining credits stay masked until the eye is clicked", async ({
   );
   await expect(value).toHaveText("••••••");
   await expect(eye).toHaveAccessibleName("Show credits");
+  expect(await saved()).toEqual(["true", "false", "true", "false"]);
 });
 
 // Sends a popup view the way the backend's "rewrite" event does.

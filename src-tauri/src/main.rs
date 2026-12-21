@@ -89,6 +89,9 @@ struct Prefs {
     onboarded: bool,
     /// Ask the model for open questions after the rewrite.
     gaps: bool,
+    /// Show the remaining OpenRouter balance whenever Settings opens.
+    /// Off by default: the balance stays masked until the user asks for it.
+    credits: bool,
     /// Background notes sent with every rewrite.
     spellbook: String,
     /// Background notes sent only for one destination.
@@ -110,6 +113,7 @@ impl Default for Prefs {
             connected: false,
             onboarded: false,
             gaps: true,
+            credits: false,
             spellbook: String::new(),
             notes: BTreeMap::new(),
             modes: BTreeMap::new(),
@@ -399,6 +403,7 @@ fn configure(
         }
         "finish" => p.onboarded = true,
         "gaps" => p.gaps = value == "true",
+        "credits" => p.credits = value == "true",
         "spellbook" => {
             check_note(&value)?;
             p.spellbook = value
@@ -941,6 +946,7 @@ mod tests {
             "connected",
             "floating",
             "gaps",
+            "credits",
             "spellbook",
             "notes",
             "modes",
@@ -951,6 +957,7 @@ mod tests {
             assert!(p.get(k).is_some())
         }
         assert_eq!(p["gaps"], true);
+        assert_eq!(p["credits"], false);
     }
     #[test]
     fn old_preferences_still_load() {
@@ -960,7 +967,7 @@ mod tests {
             (p.model.as_str(), p.shortcut.as_str()),
             ("a/b", "Alt+Space")
         );
-        assert!(p.floating && p.connected && p.onboarded && p.gaps);
+        assert!(p.floating && p.connected && p.onboarded && p.gaps && !p.credits);
         assert!(
             p.spellbook.is_empty()
                 && p.notes.is_empty()

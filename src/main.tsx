@@ -60,6 +60,7 @@ type Settings = {
   onboarded: boolean;
   registered: boolean;
   gaps: boolean;
+  credits: boolean;
   spellbook: string;
   notes: Partial<Record<Profile, string>>;
   modes: Partial<Record<Profile, Mode>>;
@@ -70,6 +71,7 @@ const withDefaults = (s: Partial<Settings>) =>
   ({
     ...s,
     gaps: s.gaps ?? true,
+    credits: s.credits ?? false,
     spellbook: s.spellbook ?? "",
     notes: s.notes ?? {},
     modes: s.modes ?? {},
@@ -210,53 +212,84 @@ const usd = new Intl.NumberFormat("en-US", {
   style: "currency",
   currency: "USD",
 });
-// The balance is masked like a password. It is fetched only when the user
-// reveals it, dropped when they hide it, and masked again whenever Settings
-// reopens, so the number is never on screen or in the page unless asked for.
-function CreditsRow({ fail }: { fail: (message: string) => void }) {
+// The balance is masked like a password unless the user chooses to see it.
+// The eye button saves that choice as a setting: while it is on, a fresh
+// balance is fetched each time Settings opens; while it is off, the number is
+// neither fetched nor in the page.
+function CreditsRow({
+  on,
+  save,
+  fail,
+}: {
+  on: boolean;
+  save: (on: boolean) => Promise<boolean>;
+  fail: (message: string) => void;
+}) {
   const [credits, setCredits] = useState<Credits>();
   const [loading, setLoading] = useState(false);
   const request = useRef(0);
+  const asked = useRef(false);
+  const latest = useRef(on);
+  latest.current = on;
   const hide = () => {
     request.current++;
     setCredits(undefined);
     setLoading(false);
   };
-  useEffect(() => {
-    const off = listen("refresh", hide);
-    return () => {
-      void off.then((f) => f());
-    };
-  }, []);
-  const toggle = async () => {
-    if (credits || loading) return hide();
+  const load = async () => {
     const id = ++request.current;
+    // A reveal the user just asked for is undone if it fails; a failed lookup
+    // when Settings opens leaves their saved choice alone.
+    const revert = asked.current;
+    asked.current = false;
     setLoading(true);
     fail("");
     try {
       const next = await invoke<Credits>("credits");
       if (id === request.current) setCredits(next);
     } catch (e) {
-      if (id === request.current) fail(String(e));
+      if (id !== request.current) return;
+      setCredits(undefined);
+      // Saving clears the error line, so turn the setting off first.
+      if (revert) await save(false);
+      fail(String(e));
     } finally {
       if (id === request.current) setLoading(false);
     }
   };
-  const shown = credits !== undefined;
-  const label = shown ? "Hide credits" : "Show credits";
+  useEffect(() => {
+    if (on) void load();
+    else hide();
+  }, [on]);
+  useEffect(() => {
+    // Settings reopened: refresh the balance if it is shown, else keep it out.
+    const off = listen("refresh", () =>
+      latest.current ? void load() : hide(),
+    );
+    return () => {
+      void off.then((f) => f());
+    };
+  }, []);
+  const toggle = () => {
+    asked.current = !on;
+    void save(!on);
+  };
+  const label = on ? "Hide credits" : "Show credits";
   return (
     <Row
       title="Remaining credits"
       desc={
         !credits
-          ? "Your OpenRouter balance. Click the eye to show it."
+          ? on
+            ? "Your OpenRouter balance."
+            : "Your OpenRouter balance. Click the eye to show it here."
           : credits.scope === "account"
             ? "Your OpenRouter account balance."
             : "Left on this key’s spending limit."
       }
     >
       <output
-        className={"credits " + (shown ? "" : "masked")}
+        className={"credits " + (credits ? "" : "masked")}
         aria-label="Remaining credits"
       >
         {credits ? usd.format(credits.remaining) : "••••••"}
@@ -265,12 +298,12 @@ function CreditsRow({ fail }: { fail: (message: string) => void }) {
         className="icon"
         title={label}
         aria-label={label}
-        aria-pressed={shown}
+        aria-pressed={on}
         onClick={toggle}
       >
         {loading ? (
           <LoaderCircle size={15} className="spin" />
-        ) : shown ? (
+        ) : on ? (
           <EyeOff size={15} />
         ) : (
           <Eye size={15} />
@@ -428,7 +461,8 @@ function Preferences() {
   const [error, fail] = useState("");
   const [custom, setCustom] = useState(false);
   const [model, setModel] = useState("");
-  // Remounts the credits row, masking it, when the key changes.
+  // Remounts the credits row when the key changes, so it shows the new key's
+  // balance (or nothing, if showing credits is off).
   const [keyChanges, keyChanged] = useState(0);
   useEffect(() => {
     const refresh = () => {
@@ -606,7 +640,14 @@ function Preferences() {
           <>
             <div className="group">
               {key}
-              {s.connected && <CreditsRow key={keyChanges} fail={fail} />}
+              {s.connected && (
+                <CreditsRow
+                  key={keyChanges}
+                  on={s.credits}
+                  save={(on) => configure("credits", String(on))}
+                  fail={fail}
+                />
+              )}
               {modelRow}
               <Row
                 title="Clarifying questions"
