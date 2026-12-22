@@ -18,7 +18,7 @@ use windows_sys::{
         Security::Credentials::*,
         System::{DataExchange::*, Memory::*, Threading::*},
         UI::{
-            Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
+            Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
             Shell::ShellExecuteW,
             WindowsAndMessaging::*,
         },
@@ -375,6 +375,16 @@ fn is_edit(field: HWND) -> bool {
     ) || name.starts_with("windowsforms10.edit.")
 }
 
+// A fixed-size EDIT can silently truncate EM_REPLACESEL to its visible area,
+// even below EM_GETLIMITTEXT. Undo can then truncate the original as well.
+fn accepts_replacement(style: i32) -> bool {
+    if style & ES_MULTILINE != 0 {
+        style & ES_AUTOVSCROLL != 0
+    } else {
+        style & ES_AUTOHSCROLL != 0
+    }
+}
+
 fn snapshot(root: HWND, field: HWND) -> Option<Edit> {
     let style = unsafe { GetWindowLongW(field, GWL_STYLE) };
     if !is_edit(field) || style & ES_PASSWORD != 0 || message(field, EM_GETPASSWORDCHAR, 0, 0)? != 0
@@ -469,7 +479,11 @@ fn capture() -> Option<Capture> {
             &e.text[e.start..e.end]
         };
         let text = String::from_utf16(part).ok()?;
-        (text, e.writable.then_some(e))
+        let style = unsafe { GetWindowLongW(field, GWL_STYLE) };
+        (
+            text,
+            (e.writable && accepts_replacement(style)).then_some(e),
+        )
     } else {
         if is_edit(field)
             && (unsafe { GetWindowLongW(field, GWL_STYLE) } & ES_PASSWORD != 0
@@ -516,10 +530,29 @@ fn replace(text: &str) -> ReplaceOutcome {
     let Some(e) = TARGET_EDIT.guard().take() else {
         return NotReplaced;
     };
-    if text.contains('\0') || !unchanged(&e) {
+    if !unchanged(&e) {
         return NotReplaced;
     }
+    let outcome = write_edit(&e, text);
+    if outcome == Replaced {
+        unsafe {
+            SetForegroundWindow(e.root as HWND);
+        }
+    }
+    outcome
+}
+
+fn write_edit(e: &Edit, text: &str) -> ReplaceOutcome {
+    use ReplaceOutcome::*;
     let field = e.field as HWND;
+    let style = unsafe { GetWindowLongW(field, GWL_STYLE) };
+    if !e.writable
+        || !accepts_replacement(style)
+        || text.contains('\0')
+        || (style & ES_MULTILINE == 0 && text.contains(['\r', '\n']))
+    {
+        return NotReplaced;
+    }
     let (start, end) = if e.start == e.end {
         (0, e.text.len())
     } else {
@@ -532,7 +565,10 @@ fn replace(text: &str) -> ReplaceOutcome {
         .collect();
     let mut expected = e.text.clone();
     expected.splice(start..end, replacement.iter().copied());
-    if expected.len() > 65534 {
+    if expected.len() > 65534
+        || message(field, EM_GETLIMITTEXT, 0, 0).is_none_or(|limit| expected.len() > limit)
+        || snapshot(e.root as HWND, field).as_ref() != Some(e)
+    {
         return NotReplaced;
     }
     if e.start == e.end {
@@ -553,9 +589,6 @@ fn replace(text: &str) -> ReplaceOutcome {
         return Unconfirmed;
     }
     if snapshot(e.root as HWND, field).is_some_and(|s| s.text == expected) {
-        unsafe {
-            SetForegroundWindow(e.root as HWND);
-        }
         Replaced
     } else {
         Unconfirmed
@@ -606,6 +639,49 @@ mod tests {
             let changed = snapshot(field, field).unwrap();
             assert_eq!(String::from_utf16(&changed.text).unwrap(), "first ✨ two");
         });
+    }
+
+    #[test]
+    fn replacement_preserves_markers_and_one_undo_restores_the_original() {
+        for style in [ES_AUTOHSCROLL, ES_MULTILINE | ES_AUTOVSCROLL] {
+            edit(style, |field| {
+                message(field, EM_SETSEL, 4, 5).unwrap();
+                let saved = snapshot(field, field).unwrap();
+                assert_eq!(
+                    write_edit(&saved, "Investigate login and verify the fix."),
+                    ReplaceOutcome::Replaced
+                );
+                let after = snapshot(field, field).unwrap();
+                assert_eq!(
+                    String::from_utf16(&after.text).unwrap(),
+                    "one Investigate login and verify the fix. two"
+                );
+                assert_ne!(message(field, WM_UNDO, 0, 0).unwrap(), 0);
+                assert_eq!(snapshot(field, field).unwrap().text, saved.text);
+                message(field, EM_SETSEL, 0, 3).unwrap();
+                assert_eq!(write_edit(&saved, "stale"), ReplaceOutcome::NotReplaced);
+                assert_eq!(snapshot(field, field).unwrap().text, saved.text);
+            });
+        }
+    }
+
+    #[test]
+    fn refuses_truncating_edits_before_writing() {
+        use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
+        for style in [0, ES_MULTILINE, ES_AUTOHSCROLL] {
+            edit(style, |field| {
+                message(field, EM_SETSEL, 4, 5).unwrap();
+                if style == ES_AUTOHSCROLL {
+                    message(field, EM_SETLIMITTEXT, 12, 0).unwrap();
+                }
+                let saved = snapshot(field, field).unwrap();
+                assert_eq!(
+                    write_edit(&saved, "This rewrite will not fit in the control"),
+                    ReplaceOutcome::NotReplaced
+                );
+                assert!(snapshot(field, field).as_ref() == Some(&saved));
+            });
+        }
     }
 
     #[test]

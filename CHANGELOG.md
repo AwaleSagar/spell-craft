@@ -17,6 +17,8 @@ for published downloads and [the release guide](docs/releasing.md) for the proce
 
 ### Fixed
 
+- On Windows, Replace skips fixed-size fields and checks the field’s character limit before writing so that controls cannot silently cut off a long rewrite.
+
 - On macOS, Replace can now use Antigravity’s Paste command when the Agent input ignores both direct edits. Spellcraft verifies the selection first and restores the previous clipboard unless you copied something new.
 - Spellcraft retries failed requests to enable editor accessibility after you grant access.
 
