@@ -425,6 +425,14 @@ export function Popup() {
     [hunks, rejected],
   );
   if (!view?.phase) return null;
+  // The rewrite goes straight into the app. The popup takes over if it cannot.
+  if (view.direct)
+    return (
+      <main className="indicator" role="status">
+        <LoaderCircle size={15} className="spin" />
+        Rewriting…
+      </main>
+    );
   const { phase, replace, lost, gaps, clarifications, warnings } = view;
   const showGaps = phase === "ready" && gaps.length > 0;
   const showPills =

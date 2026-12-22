@@ -77,8 +77,12 @@ pub struct Prefs {
     pub version: u32,
     pub model: String,
     pub shortcut: String,
+    /// Replaces the selected text with its rewrite, without opening the popup.
+    pub replace_shortcut: String,
     pub floating: bool,
     pub onboarded: bool,
+    /// Spellcraft has asked for accessibility access since it last had it.
+    pub access_asked: bool,
     /// Ask the model for open questions after the rewrite.
     pub gaps: bool,
     /// Show the remaining OpenRouter balance whenever Settings opens.
@@ -102,8 +106,10 @@ impl Default for Prefs {
             version: VERSION,
             model: "deepseek/deepseek-v4.1-flash-1214".into(),
             shortcut: crate::native::DEFAULT_SHORTCUT.into(),
+            replace_shortcut: crate::native::DEFAULT_REPLACE_SHORTCUT.into(),
             floating: false,
             onboarded: false,
+            access_asked: false,
             gaps: true,
             credits: false,
             spellbook: String::new(),
@@ -270,6 +276,21 @@ impl Preferences {
         Ok(out)
     }
 
+    /// Whether to ask for accessibility access now, given whether Spellcraft has
+    /// it. True once, then false until access has been on and is lost again (an
+    /// update can do that). Never true if the answer could not be saved.
+    pub fn should_ask_access(&self, trusted: bool) -> bool {
+        let asked = !trusted;
+        if self.read(|p| p.access_asked) == asked {
+            return false;
+        }
+        let saved = self.update(|p| {
+            p.access_asked = asked;
+            Ok(())
+        });
+        asked && saved.is_ok()
+    }
+
     fn save(&self, prefs: &Prefs) -> Result<(), String> {
         if self.protected.load(Ordering::SeqCst) {
             return Err(PROTECTED.into());
@@ -328,8 +349,10 @@ mod tests {
         let keys = [
             "version",
             "shortcut",
+            "replace_shortcut",
             "model",
             "onboarded",
+            "access_asked",
             "floating",
             "gaps",
             "credits",
@@ -356,6 +379,7 @@ mod tests {
             (p.model.as_str(), p.shortcut.as_str()),
             ("a/b", "Alt+Space")
         );
+        assert_eq!(p.replace_shortcut, crate::native::DEFAULT_REPLACE_SHORTCUT);
         assert!(p.floating && p.onboarded && p.gaps && !p.credits);
         assert!(
             p.spellbook.is_empty()
@@ -595,6 +619,25 @@ mod tests {
             .is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_ne!(prefs.get().model, "x/y");
+    }
+
+    #[test]
+    fn access_is_asked_for_once_until_it_is_granted_and_lost() {
+        let path = temp_dir("access").join("preferences.json");
+        let prefs = Preferences::default();
+        // Without a place to remember the answer, do not ask.
+        assert!(!prefs.should_ask_access(false));
+        prefs.load(path.clone());
+        assert!(prefs.should_ask_access(false));
+        assert!(!prefs.should_ask_access(false));
+        // Still remembered after a relaunch.
+        let prefs = Preferences::default();
+        prefs.load(path);
+        assert!(!prefs.should_ask_access(false));
+        // Granted, then dropped by macOS: ask once more.
+        assert!(!prefs.should_ask_access(true));
+        assert!(prefs.should_ask_access(false));
+        assert!(!prefs.should_ask_access(false));
     }
 
     #[test]

@@ -413,6 +413,20 @@ footer {
 }
 
 /* Popup panel, drawn over native popover vibrancy */
+/* Shown while the direct shortcut works, in a window of its own size. */
+main.indicator {
+  background: var(--window);
+  background: color-mix(in srgb, var(--window) 80%, transparent);
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 0.5px var(--panel-line);
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: default;
+}
 main.popup {
   background: var(--window);
   background: color-mix(in srgb, var(--window) 80%, transparent);

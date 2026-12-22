@@ -31,24 +31,91 @@ pub struct Settings {
     prefs: Prefs,
     /// A key is saved in the keychain.
     connected: bool,
-    /// Accessibility access is granted.
+    /// Accessibility access is granted for every app.
     access: bool,
+    /// Access is granted, but only for apps the user chose.
+    access_some: bool,
+    /// The system offers a choice between every app and some apps (macOS 27.3 and later).
+    access_scoped: bool,
     /// Launch at login is on.
     login: bool,
     /// The saved shortcut is registered.
     registered: bool,
+    /// The saved direct-replace shortcut is registered.
+    replace_registered: bool,
 }
 
 fn current(app: &AppHandle, state: &AppState) -> Settings {
     let prefs = state.prefs.get();
-    let registered = app.global_shortcut().is_registered(prefs.shortcut.as_str());
+    let shortcuts = app.global_shortcut();
+    let registered = shortcuts.is_registered(prefs.shortcut.as_str());
+    let replace_registered = !same(&prefs.shortcut, &prefs.replace_shortcut)
+        && shortcuts.is_registered(prefs.replace_shortcut.as_str());
     Settings {
         prefs,
         connected: state.desktop.has_key(),
         access: state.desktop.accessibility(),
+        access_some: state.desktop.some_apps_only(),
+        access_scoped: state.desktop.scoped_access(),
         login: app.autolaunch().is_enabled().unwrap_or(false),
         registered,
+        replace_registered,
     }
+}
+
+fn same(a: &str, b: &str) -> bool {
+    match (a.parse::<Shortcut>(), b.parse::<Shortcut>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Saves and registers one of the two shortcuts.
+fn record(app: &AppHandle, prefs: &Preferences, value: String, direct: bool) -> Result<(), String> {
+    let next = value
+        .parse::<Shortcut>()
+        .map_err(|_| "Invalid keyboard shortcut.")?;
+    if next.mods.is_empty() {
+        return Err("Include a modifier key.".into());
+    }
+    let pick = |p: &Prefs, direct: bool| {
+        if direct {
+            p.replace_shortcut.clone()
+        } else {
+            p.shortcut.clone()
+        }
+    };
+    if same(&value, &prefs.read(|p| pick(p, !direct))) {
+        return Err("Your other Spellcraft shortcut uses those keys. Try another.".into());
+    }
+    let shortcuts = app.global_shortcut();
+    prefs.update_then(
+        |p| {
+            if direct {
+                p.replace_shortcut = value;
+            } else {
+                p.shortcut = value;
+            }
+            Ok(())
+        },
+        // Saved first; registered only once the save worked.
+        |old, _| {
+            if !shortcuts.is_registered(next) {
+                shortcuts
+                    .register(next)
+                    .map_err(|_| "That shortcut is unavailable. Try another.")?;
+                // Only keys that are ours, and not the other shortcut's.
+                let last = pick(old, direct);
+                if shortcuts.is_registered(last.as_str()) && !same(&last, &pick(old, !direct)) {
+                    ui::check(
+                        "release the old shortcut",
+                        shortcuts.unregister(last.as_str()),
+                    );
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 /// A change from the Settings window.
@@ -60,6 +127,7 @@ enum PreferenceChange {
     RemoveKey,
     Model(String),
     Shortcut(String),
+    ReplaceShortcut(String),
     Login(bool),
     Floating(bool),
     Finish,
@@ -80,6 +148,7 @@ impl PreferenceChange {
             "remove" => Self::RemoveKey,
             "model" => Self::Model(value),
             "shortcut" => Self::Shortcut(value),
+            "replace_shortcut" => Self::ReplaceShortcut(value),
             "login" => Self::Login(on),
             "floating" => Self::Floating(on),
             "finish" => Self::Finish,
@@ -120,7 +189,7 @@ pub fn configure(
     }
     let prefs = &state.prefs;
     match PreferenceChange::parse(&action, value)? {
-        PreferenceChange::Access => state.desktop.request_access(prefs.read(|p| p.floating)),
+        PreferenceChange::Access => state.desktop.open_access_settings(),
         PreferenceChange::OpenKeyPage => state.desktop.open_key_page(),
         // The key dialogs are modal: never hold a lock across them.
         PreferenceChange::AddKey => {
@@ -136,34 +205,8 @@ pub fn configure(
                 Ok(())
             })?
         }
-        PreferenceChange::Shortcut(value) => {
-            let next = value
-                .parse::<Shortcut>()
-                .map_err(|_| "Invalid keyboard shortcut.")?;
-            if next.mods.is_empty() {
-                return Err("Include a modifier key.".into());
-            }
-            let shortcuts = app.global_shortcut();
-            prefs.update_then(
-                |p| {
-                    p.shortcut = value;
-                    Ok(())
-                },
-                // Saved first; registered only once the save worked.
-                |old, _| {
-                    if !shortcuts.is_registered(next) {
-                        shortcuts
-                            .register(next)
-                            .map_err(|_| "That shortcut is unavailable. Try another.")?;
-                        ui::check(
-                            "release the old shortcut",
-                            shortcuts.unregister(old.shortcut.as_str()),
-                        );
-                    }
-                    Ok(())
-                },
-            )?
-        }
+        PreferenceChange::Shortcut(value) => record(&app, prefs, value, false)?,
+        PreferenceChange::ReplaceShortcut(value) => record(&app, prefs, value, true)?,
         PreferenceChange::Login(on) => {
             let manager = app.autolaunch();
             if on {
@@ -306,6 +349,12 @@ mod tests {
             Ok(PreferenceChange::Note(Profile::Coding, "Rust".into()))
         );
         assert_eq!(p("key", ""), Ok(PreferenceChange::AddKey));
+        assert_eq!(
+            p("replace_shortcut", "Alt+K"),
+            Ok(PreferenceChange::ReplaceShortcut("Alt+K".into()))
+        );
+        assert!(same("Shift+Control+U", "Control+Shift+KeyU"));
+        assert!(!same("Control+Shift+U", "Control+Shift+E"));
         assert!(p("note.robot", "x").is_err());
         assert_eq!(p("connected", "true"), Err("Unknown setting.".into()));
     }

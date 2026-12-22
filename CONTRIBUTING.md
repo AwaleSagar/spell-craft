@@ -68,9 +68,24 @@ OpenRouter credit. If you changed Rust types exposed to the UI, rerun the
 app tests with `UPDATE_BINDINGS=1` set for that command, review and commit
 `src/bindings/`, then rerun without the variable.
 
+### Keep Accessibility access between builds
+
+macOS ties an Accessibility grant to the app's code signature. The default ad hoc
+signature changes with every build, so each new build loses the grant. To keep it,
+sign with the same certificate each time. A free Apple Development certificate
+from Xcode works for your own Mac. List yours, then package with its name.
+
+```sh
+security find-identity -v -p codesigning
+APPLE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" npm run package
+```
+
+You need to grant access once more after switching from ad hoc signing. macOS may
+also ask to let the newly signed app use your saved OpenRouter key.
+
 ## Propose the change
 
 - For a bug, include the OS, app version, steps, expected result and actual result. Remove private drafts and credentials from logs and screenshots. Never commit keys, certificates or `.env.local`.
 - Add a regression test where possible. Put a plain-language bullet under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for user-visible changes. Group bullets under Added, Changed, Fixed, Removed or Security. Leave version numbers and dated entries to the [release process](docs/releasing.md).
 - Review `git status` and `git diff --check`, commit the relevant files, then run `git push -u origin HEAD`. Open a pull request against `AwaleSagar/spell-craft` on `main`. Include test results, any untested platforms and screenshots for visible changes.
-- Check [CI Gate](.github/workflows/ci.yml) on the pull request. It covers formatting, workflow lint, security audits, UI, core, evals and native tests on both desktops. Open the failed job to find the exact command to reproduce.
+- Check [CI Gate](.github/workflows/ci.yml) on the pull request. It covers formatting, workflow lint, security audits, UI, core, evals and native tests on both desktops. A separate job tries the app in real Windows browsers. Open the failed job to find the exact command to reproduce.

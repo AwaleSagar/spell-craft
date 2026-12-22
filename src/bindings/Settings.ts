@@ -12,9 +12,17 @@ export type Settings = {
  */
 connected: boolean, 
 /**
- * Accessibility access is granted.
+ * Accessibility access is granted for every app.
  */
 access: boolean, 
+/**
+ * Access is granted, but only for apps the user chose.
+ */
+access_some: boolean, 
+/**
+ * The system offers a choice between every app and some apps (macOS 27.3 and later).
+ */
+access_scoped: boolean, 
 /**
  * Launch at login is on.
  */
@@ -22,7 +30,19 @@ login: boolean,
 /**
  * The saved shortcut is registered.
  */
-registered: boolean, version: number, model: string, shortcut: string, floating: boolean, onboarded: boolean, 
+registered: boolean, 
+/**
+ * The saved direct-replace shortcut is registered.
+ */
+replace_registered: boolean, version: number, model: string, shortcut: string, 
+/**
+ * Replaces the selected text with its rewrite, without opening the popup.
+ */
+replace_shortcut: string, floating: boolean, onboarded: boolean, 
+/**
+ * Spellcraft has asked for accessibility access since it last had it.
+ */
+access_asked: boolean, 
 /**
  * Ask the model for open questions after the rewrite.
  */

@@ -25,6 +25,8 @@ pub struct Context {
 pub struct Capture {
     pub text: String,
     pub context: Context,
+    /// True when the user selected the text, false when it is the whole text box.
+    pub selected: bool,
     /// True when `replace` may later write a rewrite back into the same field.
     pub writable: bool,
 }
@@ -50,6 +52,8 @@ pub enum DesktopEvent {
     Activate,
     /// The captured selection changed, so Replace may no longer write to it.
     Invalidate,
+    /// The user turned on accessibility access.
+    AccessGranted,
 }
 
 pub type Events = Arc<dyn Fn(DesktopEvent) + Send + Sync>;
@@ -60,12 +64,23 @@ pub trait Desktop: Send + Sync {
     /// Sets the platform's tray or menu-bar icon.
     fn tray_icon(&self, tray: TrayIconBuilder<Wry>) -> tauri::Result<TrayIconBuilder<Wry>>;
 
-    /// Whether Spellcraft may read and write other apps' text.
+    /// Whether Spellcraft may read and write text in every other app.
     fn accessibility(&self) -> bool {
         true
     }
-    /// Asks the OS for accessibility access, where it needs asking.
-    fn request_access(&self, _floating: bool) {}
+    /// Whether the user allowed only some apps.
+    fn some_apps_only(&self) -> bool {
+        false
+    }
+    /// Whether the system lets the user choose between every app and some apps.
+    fn scoped_access(&self) -> bool {
+        false
+    }
+    /// Shows the system's own request for accessibility access, where there is
+    /// one. It also lists Spellcraft in the system's Accessibility settings.
+    fn ask_access(&self) {}
+    /// Opens the system's Accessibility settings, where there are any.
+    fn open_access_settings(&self) {}
     /// Whether this platform offers the floating Enhance button.
     fn supports_floating(&self) -> bool {
         false
@@ -74,8 +89,12 @@ pub trait Desktop: Send + Sync {
     fn observe(&self, _enabled: bool) {}
     /// True while one of Spellcraft's own windows is in front.
     fn active(&self) -> bool;
-    /// Moves the popup next to the selection or the pointer.
-    fn position(&self, popup: &WebviewWindow);
+    /// Resizes the popup (in logical pixels) and moves it next to the pointer.
+    fn place(&self, popup: &WebviewWindow, width: f64, height: f64);
+    /// Shows the popup and leaves keyboard focus in the app the user is in.
+    fn show_unfocused(&self, popup: &WebviewWindow);
+    /// Hides the popup, however it was shown, and gives the keyboard back to the user's app.
+    fn hide(&self, popup: &WebviewWindow);
     /// The user's accent shades for light and dark surfaces, where the OS has them.
     fn accent_colors(&self) -> Option<[String; 2]> {
         None
@@ -173,7 +192,9 @@ pub mod fake {
         fn active(&self) -> bool {
             false
         }
-        fn position(&self, _: &WebviewWindow) {}
+        fn place(&self, _: &WebviewWindow, _: f64, _: f64) {}
+        fn show_unfocused(&self, _: &WebviewWindow) {}
+        fn hide(&self, _: &WebviewWindow) {}
         fn open_key_page(&self) {}
         fn has_key(&self) -> bool {
             self.state().key.is_some()

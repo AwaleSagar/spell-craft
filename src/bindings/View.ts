@@ -13,6 +13,10 @@ import type { Violation } from "./Violation";
  */
 export type View = { id: number, revision: number, phase: Phase, text: string, error: string, replace: boolean, lost: boolean, manual: boolean, 
 /**
+ * The rewrite goes straight into the app. Only a small indicator shows.
+ */
+direct: boolean, 
+/**
  * The captured or typed input, for the popup's local diff.
  */
 original: string, profile: Profile, mode: Mode, 

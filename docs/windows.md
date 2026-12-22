@@ -5,10 +5,11 @@ Run the signed `Spellcraft_<version>_x64-setup.exe` from [Releases](https://gith
 ## Using the app
 
 - Enter an OpenRouter API key in the native password dialog. Windows Credential Manager stores the key for this Windows account. Preferences live in `%APPDATA%\com.spellcraft.desktop\preferences.json`.
-- Select a draft and press **Ctrl+Shift+E**. Use the teal quill in the system tray for **Settings…**, **New prompt…**, or **Quit Spellcraft**. Change the shortcut, model, launch at login and rewrite options in Settings.
-- Use **Ctrl+1** through **Ctrl+4** for modes, **Ctrl+Enter** to submit manual input, and **Escape** to cancel. Retry asks for a different version. Fix asks the model to address warnings. Both can send the previous attempt and use more credits. Only Copy writes to the clipboard.
+- Select a draft and press **Ctrl+Shift+E**, or **Ctrl+Shift+U** to replace it without the popup. Use the teal quill in the system tray for **Settings…**, **New prompt…**, or **Quit Spellcraft**. Change the shortcuts, model, launch at login and rewrite options in Settings.
+- Use **Ctrl+1** through **Ctrl+4** for modes, **Ctrl+Enter** to submit manual input, and **Escape** to cancel. Retry asks for a different version. Fix asks the model to address warnings. Both can send the previous attempt and use more credits. Copy writes to the clipboard. Replace in a web page borrows it for a moment (see below).
 - Standard Win32 edit controls with automatic scrolling support direct Replace when Spellcraft can confirm the same window, field, text and selection. An empty selection in a supported writable field sends the whole field up to 20,000 UTF-16 units. Password controls are excluded. A changed selection disables direct replacement. For fixed-size fields or rewrites that exceed the field’s character limit, use Copy and check that the result fits.
-- Other apps can supply an explicit selection through Windows UI Automation. When a target cannot be verified, Replace moves the rewrite into the popup for editing. Use Copy to paste it yourself. If no text can be read, type or paste in the popup. Destination guesses on Windows use the executable name. Browser site detection and the optional floating selection button are macOS features.
+- Text boxes in web pages work the same way in every browser: plain text boxes and rich editors, with a selection or just a caret (up to 20,000 characters). Spellcraft reads them through Windows UI Automation and recognizes the site. Replace checks that the text box, text and selection are unchanged, pastes the rewrite, and reads the box back. One Undo reverts it. Pasting puts the rewrite on the clipboard for up to a few seconds, marked to stay out of clipboard history and sync, then restores what was there. If the clipboard can't be preserved, nothing is written. Web terminals, password fields and read-only text are never written to. Chromium browsers need version 138 or later, which share their text with UI Automation by default.
+- Other apps can supply an explicit selection through Windows UI Automation. When a target cannot be verified, Replace moves the rewrite into the popup for editing. Use Copy to paste it yourself. If no text can be read, type or paste in the popup. Destination guesses on Windows use the executable name. In a browser they use the site. The optional floating selection button is a macOS feature.
 
 ## Rebuild from macOS
 
@@ -44,7 +45,7 @@ To remove the local trust later, open `certmgr.msc` as that Windows user. Match 
 Use Windows PowerShell to compare the download hash with `SHA256SUMS` from the same release. Check the installer signature before running it and the installed files afterwards. Substitute the downloaded filename.
 
 ```powershell
-$installer = "$HOME\Downloads\Spellcraft_0.2.0_x64-setup.exe"
+$installer = "$HOME\Downloads\Spellcraft_0.3.0_x64-setup.exe"
 Get-FileHash -Algorithm SHA256 $installer
 Get-AuthenticodeSignature $installer |
   Select-Object Status, SignerCertificate
@@ -53,6 +54,30 @@ Get-ChildItem "$env:LOCALAPPDATA\Spellcraft" -File |
 ```
 
 Expect Valid for each file on the signing test account. Other computers may report an untrusted certificate. Launch from Start, verify that the saved key and shortcut survived a restart, and try a disposable selection between distinct words in a standard Windows text box. Check the streamed result, Retry, Copy, Show changes and Replace. Confirm the surrounding words survive, then Undo. Repeat after changing the selection and confirm the original field stays unchanged. For manual input, check Ctrl+Enter and Escape. Live requests use the configured OpenRouter account.
+
+## Test browsers
+
+This runs capture and Replace against each installed Chrome, Edge, Firefox, Brave, Vivaldi and Opera, using a local page and a temporary profile. It makes no paid requests. It takes over the keyboard focus and clipboard for about 20 seconds per browser, so leave the PC alone while it runs.
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored browsers --nocapture
+```
+
+On 22 and 23 December 2026, all 17 checks passed in Chrome, Edge, Brave and Firefox 162 on Windows 11. They cover text boxes, rich editors, an editor in a frame, a custom paste handler, placeholders, read-only and password fields, a web terminal, text that changes while the popup is open, Undo and restoring the clipboard. This test calls the app's own code with a stand-in popup. Opera and Vivaldi have not been run.
+
+Two more tests press the real Ctrl+Shift+U with the installed, running Spellcraft. Both make small paid requests.
+
+- `installed_app` uses a native text box and a local page in each browser, about three requests per browser. It checks the words around the selection, one Undo, cancelling, a press that comes too late to cancel, and the clipboard.
+- `live_sites` uses public pages, five requests per browser: DuckDuckGo search, a W3Schools text area, and the Lexical, CKEditor and Tiptap editors. It types a draft, replaces it and checks one Undo. It never submits anything.
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored installed_app --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live_sites --nocapture
+```
+
+Both passed in the same four browsers on 23 December 2026.
+
+Firefox starts sharing its text only when asked, so Spellcraft asks as soon as Firefox comes to the front. If Firefox was already open with the cursor in a text box when Spellcraft started, click another field and back before the first rewrite.
 
 ## Earlier local build verification on 21 December 2026
 

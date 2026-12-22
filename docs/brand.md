@@ -14,9 +14,9 @@ Spellcraft uses React inside Tauri. The Mac interface runs in WKWebView and the 
 | Settings | 20 px inset, 44 px minimum rows in grouped sections, hairlines | 24 px inset, 64 px minimum setting cards with 4 px gaps |
 | Controls | WebKit switch when supported, native select, 24 px push buttons, segmented modes | Labeled On/Off switches, native select, 32 px buttons, underline on the selected mode |
 | Color | Neutral window surfaces, WebKit system accent where supported, AppKit accent on the floating button | Neutral Fluent surfaces, light and dark accent shades from UISettings with blue fallbacks |
-| Keyboard | ⌘⇧E, ⌘1–4, ⌘Return | Ctrl+Shift+E, Ctrl+1–4, Ctrl+Enter |
+| Keyboard | ⌘⇧E, ⌘⇧U, ⌘1–4, ⌘Return | Ctrl+Shift+E, Ctrl+Shift+U, Ctrl+1–4, Ctrl+Enter |
 
-Dimensions are Spellcraft layout choices for the existing 680 × 512 and 438 × 380 windows. See [Apple typography](https://developer.apple.com/design/human-interface-guidelines/typography), [Microsoft typography](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/typography) and [Windows app settings](https://learn.microsoft.com/en-us/windows/apps/design/app-settings/guidelines-for-app-settings).
+Dimensions are Spellcraft layout choices for the existing 680 × 512 and 438 × 380 windows. Replace Instantly shows a 148 × 40 **Rewriting…** indicator that never takes focus. See [Apple typography](https://developer.apple.com/design/human-interface-guidelines/typography), [Microsoft typography](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/typography) and [Windows app settings](https://learn.microsoft.com/en-us/windows/apps/design/app-settings/guidelines-for-app-settings).
 
 ## Why these details changed
 
@@ -32,7 +32,7 @@ Cover the icon and name. The OS should still be identifiable from the switches, 
 | --- | --- |
 | <img src="mac-popup.png" width="438" alt="Mac manual editor"> | <img src="windows-popup.png" width="438" alt="Windows manual editor"> |
 
-[Mac setup](welcome.png) and [Windows setup](windows-setup.png) show the running test builds. The Windows capture illustrates an unavailable shortcut while another app holds it. The README rewrite example comes from a simulated bridge.
+[Mac setup](welcome.png) is rendered from the current interface with a simulated bridge. [Windows setup](windows-setup.png) shows a running 0.2.0 test build. The Windows capture illustrates an unavailable shortcut while another app holds it. The README rewrite example comes from a simulated bridge.
 
 ## Maintenance
 

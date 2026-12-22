@@ -6,21 +6,43 @@ for published downloads and [the release guide](docs/releasing.md) for the proce
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
+- **Replace Instantly:** select text and press **Cmd+Shift+U** on macOS or **Ctrl+Shift+U** on Windows to swap it for its rewrite without opening the popup. Press again to cancel. If the text can’t be replaced safely, the popup opens with the rewrite instead. You can record a different shortcut in Settings.
 - Review individual edits in **Show changes**, apply several answers together, and remove answers to revise a rewrite.
 - The popup flags missing details, offers **Fix**, and masks recognized credentials before sending drafts. Copy and Replace restore matching placeholders.
-- Spellcraft can remember a different destination for each recognized website on macOS.
+- Spellcraft can remember a different destination for each recognized website.
 - The evaluation tool supports repeated trials, follow-up answers and comparisons of downstream model responses.
-
+- On Windows, Spellcraft now works in text boxes on web pages in any major browser. It reads a selection or the whole box, recognizes the site, and Replace writes the rewrite back. It borrows the clipboard for a moment to do this and then restores it.
 - Contributor setup, a pull request checklist and a release guide with checks for version consistency, release notes and installer checksums.
+
+### Changed
+
+- On macOS, Spellcraft asks for Accessibility access once and works across your apps from then on. **Grant Access…** opens the Accessibility page directly, and Spellcraft starts working as soon as you turn it on. It asks again only if macOS drops the access, which can happen after an update.
+- On macOS 27.3 and later, Spellcraft asks for every app instead of a list, explains which button to choose, and shows when it's limited to chosen apps. It never contacts apps you haven't allowed.
 
 ### Fixed
 
+- On macOS, closing the popup returns the keyboard to the app you were in.
+- On macOS, Replace finds a selection that spans paragraphs even when a web editor counts the line breaks differently.
+- On macOS, Spellcraft reads text in Chrome, ChatGPT and other Chromium apps that refused its earlier request and left the popup empty.
+- On Windows, Replace in a standard text box waits for a briefly busy app to confirm the change instead of reporting that it couldn’t.
+- On Windows, Firefox shares the text of the first text box you use, and a draft with several paragraphs keeps its line breaks.
+- On Windows, the first try in a newly opened browser waits for the page’s text instead of opening an empty popup.
 - On Windows, Replace skips fixed-size fields and checks the field’s character limit before writing so that controls cannot silently cut off a long rewrite.
-
 - On macOS, Replace can now use Antigravity’s Paste command when the Agent input ignores both direct edits. Spellcraft verifies the selection first and restores the previous clipboard unless you copied something new.
 - Spellcraft retries failed requests to enable editor accessibility after you grant access.
+
+### Installation and limits
+
+- **macOS 12+ on Apple silicon** — Open the DMG and drag Spellcraft to Applications. This build is signed with an Apple Development certificate and isn't notarized, so macOS may block the first launch. Choose **Open Anyway** in Privacy & Security. Updating from 0.2.0 needs Accessibility access once more because the signature changed.
+- **Windows 10/11 x64** — Run the per-user setup EXE. The development certificate isn't publicly trusted, so Windows may show a publisher warning.
+- **Replace Instantly** passed on Windows in Chrome, Edge, Brave and Firefox, and on macOS in TextEdit, Notes, ChatGPT and Safari. It isn't confirmed in Chrome on macOS, and Opera and Vivaldi haven't been tested.
+- In some rich editors on macOS, a replacement can change the spacing between other paragraphs. Undo reverts it.
+- If Firefox was already open with the cursor in a text box when Spellcraft started, click another field and back before the first rewrite.
+- Bring an OpenRouter API key with credit. Rewrites and retries use that credit.
 
 ## [0.2.0] - 2026-12-21
 

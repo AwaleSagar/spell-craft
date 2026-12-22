@@ -25,14 +25,14 @@ mod native;
 use commands::AppState;
 use desktop::{DesktopEvent, Events};
 use preferences::{Loaded, Preferences};
-use session::{Rewrites, Trigger, View};
+use session::{Phase, Rewrites, Trigger, View};
 use std::sync::{Arc, OnceLock};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager,
 };
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use ui::POPUP;
 
 /// Panics are logged before the default handler runs, so a crash leaves a trace
@@ -56,6 +56,17 @@ fn main() {
         Arc::new(move |view: &View| {
             if let Some(app) = handle.get() {
                 ui::check("update the popup", app.emit_to(POPUP, "rewrite", view));
+                if view.direct && matches!(view.phase, Phase::Ready | Phase::Error) {
+                    // The session is locked here. Finish from the main thread, later.
+                    let (app, id) = (app.clone(), view.id);
+                    tauri::async_runtime::spawn(async move {
+                        let a = app.clone();
+                        ui::check(
+                            "finish the replacement",
+                            app.run_on_main_thread(move || ui::finish_direct(&a, id)),
+                        );
+                    });
+                }
             }
         })
     };
@@ -95,12 +106,23 @@ fn main() {
         )
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _, event| {
+                .with_handler(|app, pressed, event| {
                     if event.state() == ShortcutState::Pressed {
                         let a = app.clone();
+                        let prefs = app.state::<AppState>().prefs.get();
+                        let is = |saved: &str| {
+                            saved.parse::<Shortcut>().is_ok_and(|keys| keys == *pressed)
+                        };
+                        let direct = is(&prefs.replace_shortcut) && !is(&prefs.shortcut);
                         ui::check(
-                            "open the popup",
-                            app.run_on_main_thread(move || ui::open_popup(&a, Trigger::Shortcut)),
+                            "handle the shortcut",
+                            app.run_on_main_thread(move || {
+                                if direct {
+                                    ui::replace_selection(&a)
+                                } else {
+                                    ui::open_popup(&a, Trigger::Shortcut)
+                                }
+                            }),
                         );
                     }
                 })
@@ -133,19 +155,28 @@ fn main() {
             let p = prefs.get();
             let events: Events = {
                 let a = a.clone();
+                let prefs = prefs.clone();
                 Arc::new(move |event| match event {
                     DesktopEvent::Activate => ui::open_popup(&a, Trigger::Button),
                     DesktopEvent::Invalidate => rewrites.invalidate(),
+                    DesktopEvent::AccessGranted => {
+                        log::info!("Access to other apps: all");
+                        prefs.should_ask_access(true);
+                        ui::refresh_settings(&a)
+                    }
                 })
             };
             desktop.setup(a, p.floating, events);
-            let registered = match a.global_shortcut().register(p.shortcut.as_str()) {
+            let register = |shortcut: &str| match a.global_shortcut().register(shortcut) {
                 Ok(()) => true,
                 Err(e) => {
-                    log::warn!("Could not register the shortcut {}: {e}", p.shortcut);
+                    log::warn!("Could not register the shortcut {shortcut}: {e}");
                     false
                 }
             };
+            let registered = register(&p.shortcut);
+            // Settings says so if this one is taken. It does not open for that.
+            register(&p.replace_shortcut);
             let new = MenuItem::with_id(a, "new", native::NEW_PROMPT_LABEL, true, None::<&str>)?;
             let settings = MenuItem::with_id(a, "settings", "Settings…", true, None::<&str>)?;
             let quit = MenuItem::with_id(a, "quit", "Quit Spellcraft", true, None::<&str>)?;
@@ -164,6 +195,22 @@ fn main() {
                 .build(a)?;
             if !p.onboarded || !registered || !std::env::args().any(|a| a == "--login") {
                 ui::show_settings(a)
+            }
+            let access = desktop.accessibility();
+            log::info!(
+                "Access to other apps: {}",
+                match (access, desktop.some_apps_only()) {
+                    (true, _) => "all",
+                    (_, true) => "some",
+                    _ => "off",
+                }
+            );
+            if prefs.should_ask_access(access) {
+                // Newer macOS versions may show no request at all, so show the steps too.
+                if desktop.scoped_access() {
+                    ui::show_settings(a)
+                }
+                desktop.ask_access()
             }
             Ok(())
         })

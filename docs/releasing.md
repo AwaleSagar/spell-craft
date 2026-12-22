@@ -30,8 +30,12 @@ version overwrites those files and can produce different hashes.
 npm ci
 rustup install
 rustup target add x86_64-pc-windows-gnu
-npm run release:prepare
+APPLE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" npm run release:prepare
 ```
+
+Use the same Mac certificate as the previous release so that users keep their
+Accessibility access. `security find-identity -v -p codesigning` lists yours.
+Without the variable the Mac app is ad hoc signed, and the script says so.
 
 This rebuilds both installers, checks the Mac signature, Hardened Runtime
 and DMG, and runs SignTool on Windows. No GitHub upload happens here.
@@ -41,7 +45,7 @@ inside that directory. The three release assets are
 
 | Asset | Purpose |
 | --- | --- |
-| `Spellcraft_X.Y.Z_arm64.dmg` | macOS 12+ on Apple silicon, ad hoc signed, unnotarized |
+| `Spellcraft_X.Y.Z_arm64.dmg` | macOS 12+ on Apple silicon, Apple Development certificate, unnotarized |
 | `Spellcraft_X.Y.Z_x64-setup.exe` | Windows 10/11 x64 NSIS setup, development certificate |
 | `SHA256SUMS` | One SHA-256 per installer |
 

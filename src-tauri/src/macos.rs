@@ -9,14 +9,21 @@ use std::{
 use tauri::{tray::TrayIconBuilder, AppHandle, WebviewWindow, Wry};
 
 pub const DEFAULT_SHORTCUT: &str = "Command+Shift+E";
+pub const DEFAULT_REPLACE_SHORTCUT: &str = "Command+Shift+U";
 pub const NEW_PROMPT_LABEL: &str = "New Prompt…";
 
 extern "C" {
-    fn sc_setup(trigger: extern "C" fn(), lost: extern "C" fn());
+    fn sc_setup(trigger: extern "C" fn(), lost: extern "C" fn(), granted: extern "C" fn());
+    fn sc_watch_trust();
     fn sc_trusted(prompt: bool) -> bool;
+    fn sc_trusted_some() -> bool;
+    fn sc_scoped() -> bool;
     fn sc_active() -> bool;
     fn sc_observe(enabled: bool);
-    fn sc_position(w: *mut c_void);
+    fn sc_place(w: *mut c_void, width: f64, height: f64);
+    fn sc_show_unfocused(w: *mut c_void);
+    fn sc_whole() -> bool;
+    fn sc_return_focus();
     fn sc_clear();
     fn sc_capture(button: bool) -> *mut c_char;
     fn sc_context() -> *mut c_char;
@@ -60,6 +67,11 @@ extern "C" fn on_lost() {
         events(DesktopEvent::Invalidate)
     }
 }
+extern "C" fn on_granted() {
+    if let Some(events) = EVENTS.get() {
+        events(DesktopEvent::AccessGranted)
+    }
+}
 
 pub struct Mac;
 
@@ -78,7 +90,7 @@ impl Desktop for Mac {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory),
         );
         unsafe {
-            sc_setup(on_activate, on_lost);
+            sc_setup(on_activate, on_lost, on_granted);
             sc_observe(floating)
         }
     }
@@ -92,12 +104,23 @@ impl Desktop for Mac {
     fn accessibility(&self) -> bool {
         unsafe { sc_trusted(false) }
     }
-    fn request_access(&self, floating: bool) {
+    fn some_apps_only(&self) -> bool {
+        unsafe { sc_trusted_some() }
+    }
+    fn scoped_access(&self) -> bool {
+        unsafe { sc_scoped() }
+    }
+    fn ask_access(&self) {
         unsafe {
             if !sc_trusted(true) {
-                sc_link(false)
+                sc_watch_trust()
             }
-            sc_observe(floating)
+        }
+    }
+    fn open_access_settings(&self) {
+        unsafe {
+            sc_link(false);
+            sc_watch_trust()
         }
     }
     fn supports_floating(&self) -> bool {
@@ -109,10 +132,19 @@ impl Desktop for Mac {
     fn active(&self) -> bool {
         unsafe { sc_active() }
     }
-    fn position(&self, popup: &WebviewWindow) {
+    fn place(&self, popup: &WebviewWindow, width: f64, height: f64) {
         if let Ok(ptr) = popup.ns_window() {
-            unsafe { sc_position(ptr) }
+            unsafe { sc_place(ptr, width, height) }
         }
+    }
+    fn show_unfocused(&self, popup: &WebviewWindow) {
+        if let Ok(ptr) = popup.ns_window() {
+            unsafe { sc_show_unfocused(ptr) }
+        }
+    }
+    fn hide(&self, popup: &WebviewWindow) {
+        crate::ui::check("hide the popup", popup.hide());
+        unsafe { sc_return_focus() }
     }
     fn open_key_page(&self) {
         unsafe { sc_link(true) }
@@ -145,6 +177,7 @@ impl Desktop for Mac {
             Some(Capture {
                 text,
                 context,
+                selected: !sc_whole(),
                 writable,
             })
         }

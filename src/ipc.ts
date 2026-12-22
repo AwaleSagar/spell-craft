@@ -34,6 +34,7 @@ export type SettingAction =
   | "remove"
   | "model"
   | "shortcut"
+  | "replace_shortcut"
   | "login"
   | "floating"
   | "finish"
@@ -74,6 +75,7 @@ const decodeView = (v: Partial<View>): View => ({
   replace: v.replace ?? false,
   lost: v.lost ?? false,
   manual: v.manual ?? false,
+  direct: v.direct ?? false,
   original: v.original ?? "",
   profile: isProfile(v.profile) ? v.profile : "general",
   mode: isMode(v.mode) ? v.mode : "clarify",

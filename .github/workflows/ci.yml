@@ -200,7 +200,7 @@ jobs:
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${tarball}" -o "${tmpdir}/${tarball}"
           echo "${sha256}  ${tmpdir}/${tarball}" | sha256sum -c -
           tar -xzf "${tmpdir}/${tarball}" -C "$tmpdir" gitleaks
-          "${tmpdir}/gitleaks" git --redact --no-banner
+          "${tmpdir}/gitleaks" git --redact --verbose --no-banner
 
   tauri-macos:
     name: Tauri (macOS)
@@ -281,6 +281,41 @@ jobs:
 
       - name: App tests (Windows, including Win32 edit controls)
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  # Drives real browsers. Not part of the gate until it has a record of passing.
+  windows-browsers:
+    name: Browsers (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Build UI (embedded by Tauri)
+        run: |
+          npm ci
+          npm run build
+
+      - name: Capture and Replace in Chrome, Edge and Firefox
+        env:
+          SPELLCRAFT_REQUIRE: chrome,edge,firefox
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored browsers --nocapture
 
   ci-gate:
     name: CI Gate

@@ -36,7 +36,9 @@ Download the installer for your computer and `SHA256SUMS` from the same release.
 1. On Apple silicon, open the `_arm64.dmg` download and drag **Spellcraft** to **Applications**.
 2. Open it. The build isn't notarized, so if macOS blocks it, go to **System Settings › Privacy & Security** and choose **Open Anyway**.
 3. Choose **Add API Key…** and paste your OpenRouter key. It's stored in your Keychain.
-4. Choose **Grant Access…** and turn Spellcraft on under **Accessibility**. This lets it read your selection and replace it. If macOS asks, quit Spellcraft from the menu bar and reopen it.
+4. Choose **Grant Access…** and give Spellcraft access to other apps. You do this once, and it then works across your Mac.
+   - **macOS 27.3 or later:** under **System & App Protection Override**, click **+** and add Spellcraft. Click **Override System Protections**, not **Choose Apps**, and confirm each step. [Why macOS words it this way](#troubleshooting).
+   - **Earlier versions:** turn **Spellcraft** on in the list.
 5. Choose **Finish Setup**. The quill in the menu bar is how you reach Spellcraft from now on.
 
 ### Windows
@@ -59,15 +61,29 @@ If Spellcraft can't read your selection, the popup opens empty. Type or paste yo
 | Action                                       | macOS                             | Windows                             |
 | :------------------------------------------- | :-------------------------------- | :---------------------------------- |
 | Rewrite the selection                        | <kbd>Cmd+Shift+E</kbd>            | <kbd>Ctrl+Shift+E</kbd>             |
+| Replace the selection instantly              | <kbd>Cmd+Shift+U</kbd>            | <kbd>Ctrl+Shift+U</kbd>             |
 | Switch mode (Polish, Clarify, Spec, Shorten) | <kbd>Cmd+1</kbd>–<kbd>Cmd+4</kbd> | <kbd>Ctrl+1</kbd>–<kbd>Ctrl+4</kbd> |
 | Submit typed text                            | <kbd>Cmd+Return</kbd>             | <kbd>Ctrl+Enter</kbd>               |
 | Close and cancel                             | <kbd>Esc</kbd>                    | <kbd>Esc</kbd>                      |
 
-You can change the main shortcut in **Settings**.
+You can change the first two shortcuts in **Settings**.
+
+### Replace instantly
+
+Select text and press <kbd>Cmd+Shift+U</kbd> on macOS or <kbd>Ctrl+Shift+U</kbd> on Windows. Spellcraft rewrites it with the same model, destination and mode, and swaps it in without opening the popup. A small **Rewriting…** indicator shows while it works. Press the shortcut again to cancel, or undo in the app to get your original back.
+
+The popup opens instead, and your text stays as it was, when:
+
+- Nothing is selected, or the text is read-only
+- You switch apps or change the selection before the rewrite arrives
+- The rewrite dropped a detail from your text, such as a link, number or quoted name
+- The request failed
+
+The popup also opens if Spellcraft couldn't confirm that the text was replaced. Check the text box before you try again.
 
 ## Shape the rewrite
 
-**Destination.** Spellcraft guesses where the text is going from the app you're in (and on macOS, the website): **Coding agent**, **Chat assistant**, **Image generator**, **Person** or **General**. Each uses different rules. A coding prompt gets a clear scope, a "read the relevant code first" step and a way to check the result. A message to a person is only polished. Click the destination in the popup to change it. Spellcraft remembers your choice for that app, or for the current site when it recognizes the host on macOS.
+**Destination.** Spellcraft guesses where the text is going from the app or website you're in: **Coding agent**, **Chat assistant**, **Image generator**, **Person** or **General**. Each uses different rules. A coding prompt gets a clear scope, a "read the relevant code first" step and a way to check the result. A message to a person is only polished. Click the destination in the popup to change it. Spellcraft remembers your choice for that app, or for the current site in a browser.
 
 **Mode.** Each destination remembers its mode.
 
@@ -91,7 +107,7 @@ You can change the main shortcut in **Settings**.
 Open **Settings…** from the menu bar or tray to:
 
 - Pick a model, or enter any OpenRouter model ID such as `anthropic/claude-sonnet-5.5`. The built-in choices are DeepSeek V4.1 Flash (the default), Mistral 5 Flash, MiMo V2.6 Flash, Mistral 5 Nano and GLM-5.3 Flash. See the [model comparison](docs/vague-prompt-test.md) for quality, speed and cost.
-- Record a new shortcut
+- Record new shortcuts for the popup and for **Replace Instantly**
 - Turn on **Launch at login**
 - Turn on the **Floating Enhance button**, which appears next to selected text (macOS only)
 - Show your remaining OpenRouter credits (off by default)
@@ -110,13 +126,13 @@ Open **Settings…** from the menu bar or tray to:
 ## Troubleshooting
 
 **Replace put the rewrite in the popup instead of my app.**
-Spellcraft only writes into another app when it can confirm the same field still holds the same selected text. If it can't, for example because the selection changed, the target is a terminal or the app doesn't allow it, the rewrite goes into the popup so you can edit it or Copy it. On Windows, direct Replace works in standard Windows text boxes. Most other apps support Copy only.
+Spellcraft only writes into another app when it can confirm the same field still holds the same selected text. If it can't, for example because the selection changed, the target is a terminal or the app doesn't allow it, the rewrite goes into the popup so you can edit it or Copy it. On Windows, direct Replace works in standard Windows text boxes and in text boxes on web pages. In web pages it pastes the rewrite, then restores your clipboard. Most other apps support Copy only.
 
 **Replace in Antigravity on macOS.**
 Select the words to change in the Agent input and leave the selection in place until Replace finishes. If Antigravity ignores both direct edits, Spellcraft can use Antigravity’s Paste command for that selection. This temporarily puts the rewrite on the Mac clipboard. Spellcraft saves the previous contents in memory and restores them unless the clipboard changes. If the clipboard can't be preserved or the edit can't be confirmed, check the original field before using Copy and pasting manually.
 
 **The popup opens empty.**
-Spellcraft couldn't read the selection. On macOS, check that Spellcraft is on under **System Settings › Privacy & Security › Accessibility**. Some apps don't share their selection at all. Paste your text into the popup instead. To see the reason on macOS, run this command while you press the shortcut. It logs only the reason and the text length.
+Spellcraft couldn't read the selection. On macOS, check that Spellcraft's Settings shows **Allowed** next to Accessibility access. Some apps don't share their selection at all. Paste your text into the popup instead. To see the reason on macOS, run this command while you press the shortcut. It logs only the reason and the text length.
 
 ```bash
 log stream --predicate 'subsystem == "com.spellcraft.desktop"'
@@ -129,7 +145,18 @@ Another app may already use it. Record a different one in Settings. If you're ru
 It needs Accessibility access. Some apps don't report selections, but the shortcut may still work in them.
 
 **macOS asks for Accessibility access again after an update.**
-Builds are signed for local use, so macOS treats each new build as a new app. Grant access again.
+macOS ties the grant to the app's signature. Version 0.2.0 was ad hoc signed, so updating from it needs access once more. From 0.3.0, releases are signed with a certificate, and the grant carries over while that certificate stays the same. Spellcraft asks again whenever macOS drops it. The switch may still look on. If so, select Spellcraft in the Accessibility list, remove it with **−**, then add it again with **+**. Local builds are ad hoc signed unless you [sign them with a certificate](CONTRIBUTING.md#keep-accessibility-access-between-builds).
+
+**macOS asks me to choose apps, or warns about overriding protections.**
+From macOS 27.3, macOS shows this sheet when you add an app like Spellcraft. Spellcraft can't hide it or answer it. **Choose Apps** limits Spellcraft to the apps you pick. **Override System Protections** covers every app. The warning is serious: macOS has no smaller permission that covers every app, so this one would also let an app read your data and keystrokes. Spellcraft uses it only to read the text you ask it to rewrite, write the rewrite back and, if you turn on the floating button, notice selections. If you'd rather limit it, choose your apps. Spellcraft then works in those and leaves the rest alone. To change from chosen apps to every app, remove Spellcraft with **−** and add it again. Apps you allowed before updating to 27.3 keep their access, so they never show this sheet.
+
+**Access is on, but Spellcraft doesn't work in one app.**
+If Settings shows **Allowed**, you don't need to grant access to that app. macOS and the apps themselves still set limits:
+
+- Password fields are never read, and some apps don't share their text or don't accept edits. Use Copy there.
+- Chrome, Slack, VS Code and similar apps share text only after another app asks. Spellcraft asks for you, so the first try may take a moment.
+- macOS requires you to turn the switch on yourself. No app can grant itself access. On a managed Mac, your organization may control it.
+- The grant applies to one user account on one Mac.
 
 More detail: [app compatibility and test coverage](docs/verification.md) · [Windows notes](docs/windows.md)
 

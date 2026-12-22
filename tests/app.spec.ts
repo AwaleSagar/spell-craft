@@ -11,7 +11,11 @@ test.beforeEach(async ({ page }) => {
       model: "deepseek/deepseek-v4.1-flash-1214",
       shortcut: windows ? "Control+Shift+E" : "Command+Shift+E",
       registered: true,
+      replace_shortcut: windows ? "Control+Shift+U" : "Command+Shift+U",
+      replace_registered: true,
       access: false,
+      access_some: false,
+      access_scoped: false,
       connected: false,
       onboarded: false,
       floating: false,
@@ -81,6 +85,31 @@ test.beforeEach(async ({ page }) => {
     };
   });
 });
+test("access on macOS 27.3 asks for every app, not a list", async ({
+  page,
+}, info) => {
+  await page.goto("/");
+  const show = (change: object) =>
+    page.evaluate((change) => {
+      const w = window as any;
+      const invoke = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        const out = await invoke(cmd, args);
+        return cmd === "settings" ? { ...out, ...change } : out;
+      };
+      w.refresh({ payload: null });
+    }, change);
+  await show({ access_scoped: true });
+  await expect(page.getByText("not Choose Apps")).toBeVisible();
+  await page.screenshot({ path: info.outputPath("scoped.png") });
+  await show({ access_scoped: true, access_some: true });
+  await expect(page.getByText("On for chosen apps only")).toBeVisible();
+  await expect(page.getByText("Allowed", { exact: true })).toHaveCount(0);
+  await page.getByText("Grant access").click();
+  expect(await page.evaluate(() => (window as any).configs)).toEqual([
+    { action: "access", value: "" },
+  ]);
+});
 test("onboarding, shortcut, key status and settings", async ({
   page,
 }, info) => {
@@ -89,7 +118,9 @@ test("onboarding, shortcut, key status and settings", async ({
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: info.outputPath("welcome.png") });
   await page.getByText("Add API key").click();
+  await expect(page.getByText("use it in all your apps")).toBeVisible();
   await page.getByText("Grant access").click();
+  await expect(page.getByText("Allowed", { exact: true })).toBeVisible();
   await page.getByLabel("Change keyboard shortcut").click();
   await page.keyboard.press("Alt+Shift+H");
   await expect(page.locator("kbd").last()).toHaveText("H");
@@ -107,6 +138,48 @@ test("onboarding, shortcut, key status and settings", async ({
   await expect(
     page.getByRole("button", { name: "New Prompt" }),
   ).toBeInViewport();
+});
+test("the instant replace shortcut has its own setting and indicator", async ({
+  page,
+}, info) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: /Finish|Continue/ }).click();
+  const row = page.locator(".row", { hasText: "Replace Instantly" });
+  await expect(row.locator("kbd")).toHaveText(["⌘", "⇧", "U"]);
+  await row.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath("replace-setting.png") });
+  await page.getByLabel("Change instant replace shortcut").click();
+  await page.keyboard.press("Alt+Shift+J");
+  await expect(row.locator("kbd")).toHaveText(["⌥", "⇧", "J"]);
+  expect(await page.evaluate(() => (window as any).configs.at(-1))).toEqual({
+    action: "replace_shortcut",
+    value: "Alt+Shift+J",
+  });
+  // The other shortcut is untouched.
+  await expect(
+    page.getByLabel("Change keyboard shortcut").locator("kbd"),
+  ).toHaveText(["⌘", "⇧", "E"]);
+
+  await page.setViewportSize({ width: 148, height: 40 });
+  await page.goto("/?popup");
+  const send = (view: object) =>
+    page.evaluate((v) => (window as any).rewrite({ payload: v }), view);
+  await send({ id: 2, revision: 1, phase: "streaming", direct: true });
+  await expect(page.getByRole("status")).toHaveText("Rewriting…");
+  await expect(page.getByRole("button")).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("indicator.png") });
+  // It could not replace: the ordinary popup takes over with the rewrite.
+  await page.setViewportSize({ width: 438, height: 380 });
+  await send({
+    id: 2,
+    revision: 2,
+    phase: "ready",
+    text: "Investigate the login bug.",
+    lost: true,
+    error: "Couldn’t replace the text in the app. Copy the rewrite instead.",
+  });
+  await expect(page.getByText("Investigate the login bug.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy" })).toBeVisible();
 });
 test("manual input, streaming, stale events, copy-only and dismiss", async ({
   page,

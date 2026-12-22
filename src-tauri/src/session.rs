@@ -21,6 +21,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use ts_rs::TS;
 
@@ -51,6 +52,8 @@ pub struct View {
     pub replace: bool,
     pub lost: bool,
     pub manual: bool,
+    /// The rewrite goes straight into the app. Only a small indicator shows.
+    pub direct: bool,
     /// The captured or typed input, for the popup's local diff.
     pub original: String,
     pub profile: Profile,
@@ -121,10 +124,24 @@ pub enum Effect {
     ShowSettings,
 }
 
+/// How a direct replacement ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// Cancelled, or already finished.
+    Stale,
+    /// The app holds the rewrite.
+    Replaced,
+    /// Nothing was replaced, or that could not be confirmed. Show the popup, with
+    /// keyboard focus only when the user is still where they pressed the shortcut.
+    Review { focus: bool },
+}
+
 /// What opened the popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Shortcut,
+    /// The shortcut that replaces the selection without a popup.
+    Direct,
     /// The floating Enhance button.
     Button,
     /// New Prompt: no capture.
@@ -281,6 +298,8 @@ struct Session {
     last_warnings: Vec<Violation>,
     cache: Vec<(CacheKey, CacheEntry)>,
     task: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// When the last direct replacement was written.
+    replaced: Option<Instant>,
 }
 
 impl Session {
@@ -395,14 +414,25 @@ impl Rewrites {
     }
 
     /// Starts a session: captures text and rewrites it, or waits for input.
-    pub fn open(self: &Arc<Self>, trigger: Trigger) {
+    /// False when the press only came too late to cancel a direct replacement.
+    pub fn open(self: &Arc<Self>, trigger: Trigger) -> bool {
         let capture = match trigger {
             Trigger::Manual => None,
-            Trigger::Shortcut => self.desktop.capture(false),
+            Trigger::Shortcut | Trigger::Direct => self.desktop.capture(false),
             Trigger::Button => self.desktop.capture(true),
         }
         .filter(|c| !c.text.trim().is_empty());
         let mut s = self.session.guard();
+        // A caret follows a finished replacement. With a new selection, it is a new request.
+        if trigger == Trigger::Direct
+            && !capture.as_ref().is_some_and(|c| c.selected)
+            && s.replaced
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
+        {
+            log::info!("Ignored a press right after a direct replacement");
+            self.desktop.clear();
+            return false;
+        }
         s.reset();
         match capture {
             Some(c) => {
@@ -417,6 +447,8 @@ impl Rewrites {
                 s.host = c.context.host;
                 s.view.app = c.context.app;
                 s.view.replace = c.writable;
+                // Without a selection to replace, show the rewrite before anything changes.
+                s.view.direct = trigger == Trigger::Direct && c.writable && c.selected;
                 self.run(&mut s, None);
             }
             None => {
@@ -429,6 +461,7 @@ impl Rewrites {
                 self.publish(&mut s);
             }
         }
+        true
     }
 
     /// Ends the session, cancelling any request.
@@ -437,6 +470,42 @@ impl Rewrites {
         let mut s = self.session.guard();
         s.reset();
         self.publish(&mut s);
+    }
+
+    /// Whether a direct replacement is under way.
+    pub fn direct(&self) -> bool {
+        self.session.guard().view.direct
+    }
+
+    /// Finishes direct replacement `id` once its request has ended: writes the
+    /// rewrite over the selection, or turns the session into an ordinary popup.
+    pub fn finish_direct(self: &Arc<Self>, id: u32) -> Finish {
+        let mut s = self.session.guard();
+        if s.view.id != id || !s.view.direct || s.view.phase == Phase::Streaming {
+            return Finish::Stale;
+        }
+        s.view.direct = false;
+        self.publish(&mut s);
+        // Nobody has read this rewrite yet. If it lost a link, a number or a
+        // masked credential, let the user look at it first.
+        let dropped = s
+            .view
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Violation::DroppedAnchor { .. }));
+        let write = s.view.phase == Phase::Ready && !dropped;
+        let lost = s.view.lost;
+        drop(s);
+        if lost || !self.desktop.valid() {
+            self.desktop.clear();
+            self.invalidate();
+            return Finish::Review { focus: false };
+        }
+        if write && self.apply(id, Action::Replace(None)) == Ok(Effect::HidePopup) {
+            self.session.guard().replaced = Some(Instant::now());
+            return Finish::Replaced;
+        }
+        Finish::Review { focus: true }
     }
 
     /// The captured selection changed: Replace may no longer write to it.
@@ -632,7 +701,8 @@ impl Rewrites {
             clarifications: s.view.clarifications.clone(),
             model: p.model.clone(),
             spellbook: redact::mask_context(&p.spellbook_for(s.view.profile)),
-            gaps_enabled: p.gaps,
+            // Nobody sees the questions when the rewrite goes straight into the app.
+            gaps_enabled: p.gaps && !s.view.direct,
         })
     }
 
@@ -1212,6 +1282,7 @@ mod tests {
                     host: "chatgpt.com".into(),
                     app: "Google Chrome".into(),
                 },
+                selected: true,
                 writable,
             })
         })
@@ -1368,6 +1439,128 @@ mod tests {
         assert_eq!(h.act(Action::Replace(None)), Ok(Effect::HidePopup));
         assert_eq!(h.desktop.state().replaced, [" Rewritten. "]);
         assert_eq!(h.rewrites.view().phase, Phase::Idle);
+    }
+
+    fn direct(name: &str, desktop: Arc<FakeDesktop>) -> (Harness, Finish) {
+        let h = Harness::new(name, desktop);
+        h.rewrites.open(Trigger::Direct);
+        assert!(h.rewrites.direct());
+        let id = h.rewrites.view().id;
+        h.rewrites.settle();
+        let finish = h.rewrites.finish_direct(id);
+        assert!(!h.rewrites.direct());
+        assert_eq!(h.rewrites.finish_direct(id), Finish::Stale);
+        (h, finish)
+    }
+
+    #[test]
+    fn the_direct_shortcut_replaces_the_selection() {
+        let desktop = selection(" fix login ", true);
+        desktop.state().replace = ReplaceOutcome::Replaced;
+        let (h, finish) = direct("direct", desktop);
+        assert_eq!(finish, Finish::Replaced);
+        assert_eq!(h.desktop.state().replaced, [" Rewritten. "]);
+        assert_eq!(h.rewrites.view().phase, Phase::Idle);
+        // One request, which never asks for questions nobody would see.
+        let calls = h.rewriter.calls.guard();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].to_string().contains("<<<GAPS>>>"));
+    }
+
+    #[test]
+    fn the_direct_shortcut_shows_the_popup_when_it_cannot_replace() {
+        for (outcome, message) in [
+            (ReplaceOutcome::NotReplaced, NOT_REPLACED_MESSAGE),
+            (ReplaceOutcome::Unconfirmed, UNCONFIRMED_MESSAGE),
+        ] {
+            let desktop = selection("fix login", true);
+            desktop.state().replace = outcome;
+            let (h, finish) = direct("direct-fail", desktop);
+            assert_eq!(finish, Finish::Review { focus: true });
+            let v = h.rewrites.view();
+            assert_eq!((v.phase, v.error.as_str()), (Phase::Ready, message));
+            assert_eq!(v.text, "Rewritten.");
+        }
+        // No key: the popup explains, and nothing was written.
+        let desktop = selection("fix login", true);
+        desktop.state().key = None;
+        let (h, finish) = direct("direct-key", desktop);
+        assert_eq!(finish, Finish::Review { focus: true });
+        assert_eq!(h.rewrites.view().error, NO_KEY);
+        assert!(h.desktop.state().replaced.is_empty());
+    }
+
+    #[test]
+    fn the_direct_shortcut_writes_nothing_after_the_user_moves_on() {
+        let desktop = selection("fix login", true);
+        desktop.state().valid = false;
+        let (h, finish) = direct("direct-moved", desktop);
+        assert_eq!(finish, Finish::Review { focus: false });
+        let v = h.rewrites.view();
+        assert!(v.lost && !v.replace && v.text == "Rewritten.");
+        assert!(h.desktop.state().replaced.is_empty());
+    }
+
+    #[test]
+    fn a_direct_rewrite_that_lost_something_waits_for_review() {
+        let desktop = selection("see https://example.com/a and fix it", true);
+        desktop.state().replace = ReplaceOutcome::Replaced;
+        let (h, finish) = direct("direct-lost", desktop);
+        assert_eq!(finish, Finish::Review { focus: true });
+        assert!(h.desktop.state().replaced.is_empty());
+        // The user can still choose Replace.
+        assert_eq!(h.act(Action::Replace(None)), Ok(Effect::HidePopup));
+    }
+
+    #[test]
+    fn without_a_replaceable_selection_the_direct_shortcut_opens_the_popup() {
+        let caret = selection("the whole text box", true);
+        caret.state().capture.as_mut().unwrap().selected = false;
+        for desktop in [
+            caret,
+            selection("read only", false),
+            FakeDesktop::new(|_| ()),
+        ] {
+            let h = Harness::new("direct-popup", desktop);
+            h.rewrites.open(Trigger::Direct);
+            assert!(!h.rewrites.direct());
+            let id = h.rewrites.view().id;
+            h.rewrites.settle();
+            assert_eq!(h.rewrites.finish_direct(id), Finish::Stale);
+            assert!(h.desktop.state().replaced.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_press_too_late_to_cancel_does_nothing_but_a_new_selection_works() {
+        let desktop = selection("fix login", true);
+        desktop.state().replace = ReplaceOutcome::Replaced;
+        let (h, finish) = direct("direct-late", desktop);
+        assert_eq!(finish, Finish::Replaced);
+        h.desktop.state().capture.as_mut().unwrap().selected = false;
+        assert!(!h.rewrites.open(Trigger::Direct));
+        assert_eq!(h.rewrites.view().phase, Phase::Idle);
+        assert_eq!(h.rewriter.calls.guard().len(), 1);
+        h.desktop.state().capture.as_mut().unwrap().selected = true;
+        assert!(h.rewrites.open(Trigger::Direct) && h.rewrites.direct());
+        // The main shortcut always answers.
+        h.desktop.state().capture.as_mut().unwrap().selected = false;
+        assert!(h.rewrites.open(Trigger::Shortcut));
+    }
+
+    #[test]
+    fn cancelling_a_direct_replacement_writes_nothing() {
+        let h = Harness::new("direct-cancel", selection("fix login", true));
+        let (_gate, held) = mpsc::channel();
+        h.script(Script::Hold(vec![], held, Ok(("Late.".into(), vec![]))));
+        h.rewrites.open(Trigger::Direct);
+        let id = h.rewrites.view().id;
+        assert_eq!(h.rewrites.finish_direct(id), Finish::Stale);
+        assert!(h.rewrites.direct());
+        h.rewrites.close();
+        assert!(!h.rewrites.direct());
+        assert_eq!(h.rewrites.finish_direct(id), Finish::Stale);
+        assert!(h.desktop.state().replaced.is_empty());
     }
 
     #[test]

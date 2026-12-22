@@ -1,6 +1,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
 #import <Security/Security.h>
+#import <dlfcn.h>
 #import <os/log.h>
 
 // All AppKit and AX calls run on the main thread. Keychain reads run on a worker.
@@ -35,13 +36,56 @@ static BOOL observing;
 static NSTimer *settle;
 static void (*trigger)(void);
 static void (*lost)(void);
+static void (*granted)(void);
 
 // YES while Spellcraft itself is the active app (the user is working in one of its windows).
 bool sc_active(void) { return NSApp.isActive; }
 
-bool sc_trusted(bool prompt) {
-    NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @(prompt)};
+// From macOS 27.3 a user can allow Spellcraft to control every app or only chosen ones, and
+// AXIsProcessTrusted is true for both. These constants tell them apart. They are looked up by
+// name so that Spellcraft also builds with older SDKs and runs on older systems (nil there).
+static NSString *constant(const char *name) {
+    CFStringRef *value = dlsym(RTLD_DEFAULT, name);
+    return value ? (__bridge NSString *)*value : nil;
+}
+static NSString *targetOption(void) {
+    static NSString *option;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      if (constant("kAXTrustedCheckTargetAllApplications"))
+          option = constant("kAXTrustedCheckOptionTargetBundleIdentifier");
+    });
+    return option;
+}
+static BOOL trustedFor(NSString *target, BOOL prompt) {
+    NSMutableDictionary *options =
+        [@{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @(prompt)} mutableCopy];
+    if (targetOption() && target)
+        options[targetOption()] = target;
     return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+}
+
+// YES on systems where the user can limit Spellcraft to chosen apps.
+bool sc_scoped(void) { return targetOption() != nil; }
+
+// YES when Spellcraft may control every app. Only ever asks for every app, never for a list.
+bool sc_trusted(bool prompt) {
+    return trustedFor(constant("kAXTrustedCheckTargetAllApplications"), prompt);
+}
+
+// YES when Spellcraft may control some apps but not all of them.
+bool sc_trusted_some(void) { return sc_scoped() && !sc_trusted(false) && AXIsProcessTrusted(); }
+
+// Check this before sending an app any request: macOS may answer a request to an app that is
+// not allowed by asking the user about that one app.
+static BOOL mayControl(pid_t pid) {
+    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted())
+        return NO;
+    if (!sc_scoped() || sc_trusted(false))
+        return YES;
+    NSString *bundle =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier;
+    return bundle && trustedFor(bundle, NO);
 }
 
 static NSScreen *screenAt(NSPoint point) {
@@ -61,13 +105,17 @@ static void position(NSWindow *w, NSPoint point, CGFloat offset) {
                                   MAX(NSMinY(area), MIN(y, NSMaxY(area) - size.height)))];
 }
 
-void sc_position(void *ptr) {
+void sc_place(void *ptr, double width, double height) {
     NSWindow *w = (__bridge NSWindow *)ptr;
+    [w setContentSize:NSMakeSize(width, height)];
     w.collectionBehavior =
         NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
     w.level = NSFloatingWindowLevel;
     position(w, NSEvent.mouseLocation, 16);
 }
+// In front of the other apps, without activating Spellcraft: the user's app keeps the keyboard.
+void sc_show_unfocused(void *ptr) { [(__bridge NSWindow *)ptr orderFrontRegardless]; }
+bool sc_whole(void) { return originalWhole; }
 
 static BOOL equalSelection(Selection a, Selection b) {
     return a.pid == b.pid && a.range.location == b.range.location && a.range.length == b.range.length;
@@ -87,23 +135,49 @@ static BOOL textRole(NSString *role) {
 }
 
 // Chromium and Electron apps (Chrome, VS Code, Cursor, Slack, Claude, Codex) build their
-// accessibility tree only after a client asks for it. Returns YES when it was just requested.
-static NSMutableSet<NSNumber *> *enabledApps;
-static BOOL enableAccessibility(pid_t pid) {
-    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted())
-        return NO;
+// accessibility tree only after a client asks for it.
+static BOOL chromium(pid_t pid) {
+    NSURL *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleURL;
+    NSURL *frameworks = [app URLByAppendingPathComponent:@"Contents/Frameworks"];
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *name in frameworks ? [files contentsOfDirectoryAtPath:frameworks.path error:nil] : @[])
+        if ([name hasSuffix:@".framework"] &&
+            [files fileExistsAtPath:[[frameworks.path stringByAppendingPathComponent:name]
+                                        stringByAppendingPathComponent:@"Resources/resources.pak"]])
+            return YES;
+    return NO;
+}
+// Electron takes AXManualAccessibility. Chrome and ChatGPT refuse it and take only
+// AXEnhancedUserInterface, the flag screen readers set. That one can disturb window animations,
+// so it is sent only to Chromium apps. They need a few seconds to act on it, so this runs as
+// soon as the user switches to an app. Returns how many seconds its tree may still need.
+static NSMutableDictionary<NSNumber *, NSDate *> *enabledApps;
+static NSTimeInterval enableAccessibility(pid_t pid) {
+    const NSTimeInterval build = 4;
+    if (!mayControl(pid))
+        return 0;
     if (!enabledApps)
-        enabledApps = [NSMutableSet new];
-    if ([enabledApps containsObject:@(pid)])
-        return NO;
+        enabledApps = [NSMutableDictionary new];
+    NSDate *asked = enabledApps[@(pid)];
+    if (asked)
+        return MAX(0, build + asked.timeIntervalSinceNow);
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 0.25);
     AXError err = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+    if (err != kAXErrorSuccess && chromium(pid)) {
+        AXError refused = err;
+        err = AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+        os_log(logger(), "asked a Chromium app for its text (AXError %d, then %d)", refused, err);
+        // Chromium acts on this flag but still answers "not implemented".
+        if (err == kAXErrorNotImplemented)
+            err = kAXErrorSuccess;
+    }
     CFRelease(app);
     // Permission can be granted while the editor is running. Retry failed requests.
-    if (err == kAXErrorSuccess)
-        [enabledApps addObject:@(pid)];
-    return err == kAXErrorSuccess;
+    if (err != kAXErrorSuccess)
+        return 0;
+    enabledApps[@(pid)] = NSDate.date;
+    return build;
 }
 
 // Inspect metadata only until a user explicitly requests a rewrite. With allowCaret, a text
@@ -119,8 +193,8 @@ static id focusedElement(pid_t pid, float timeout) {
 }
 static id selection(pid_t pid, Selection *out, BOOL bounds, BOOL allowCaret, float timeout,
                     const char **why) {
-    *why = "untrusted or own process";
-    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted())
+    *why = "no access to this app, or own process";
+    if (!mayControl(pid))
         return nil;
     id ref = focusedElement(pid, timeout);
     *why = "no focused element";
@@ -279,15 +353,16 @@ char *sc_capture(bool fromButton) {
     pid_t pid = front();
     Selection sel = {0};
     const char *why = NULL;
-    BOOL fresh = enableAccessibility(pid);
+    int tries = enableAccessibility(pid) / .12;
     id ref = selection(pid, &sel, NO, !fromButton, 0.6, &why);
     // A newly requested Chromium tree is built asynchronously.
-    for (int i = 0; !ref && fresh && i < 5; i++) {
+    for (int i = 0; !ref && i < tries; i++) {
         usleep(120000);
         ref = selection(pid, &sel, NO, !fromButton, 0.6, &why);
     }
     if (!ref) {
-        os_log(logger(), "capture failed: %{public}s", why);
+        os_log(logger(), "capture failed in %{public}@: %{public}s",
+               [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier, why);
         return NULL;
     }
     if (fromButton && (![ref isEqual:expected] || !equalSelection(sel, hover)))
@@ -362,7 +437,7 @@ bool sc_valid(bool editing) {
         return false;
     if (editing && !originalWindow)
         return invalid("no window");
-    if (!AXIsProcessTrusted())
+    if (!mayControl(original.pid))
         return invalid("untrusted");
     pid_t active = front();
     BOOL targetFront = active == original.pid;
@@ -425,16 +500,50 @@ static void backToPopup(void) {
     else
         [NSApp activateIgnoringOtherApps:YES];
 }
+// After the popup closes, macOS leaves Spellcraft active with no window, so the user's next
+// keys go nowhere. Give the keyboard back to the app whose menu bar is showing.
+void sc_return_focus(void) {
+    if (!NSApp.isActive)
+        return;
+    for (NSWindow *w in NSApp.windows)
+        if (w.visible && w.canBecomeKeyWindow)
+            return; // The user still has Settings open.
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.menuBarOwningApplication;
+    if (!app || app.processIdentifier == getpid())
+        return;
+    if (@available(macOS 14, *))
+        [NSApp yieldActivationToApplication:app];
+    [app activateWithOptions:0];
+}
 // Whitespace-insensitive form for comparing what an editor reports: rich editors turn spaces
 // into no-break spaces, add paragraph breaks and object placeholders.
-static NSString *squash(NSString *s) {
-    if (![s isKindOfClass:NSString.class])
-        return nil;
+static NSArray<NSString *> *words(NSString *s) {
     NSMutableCharacterSet *gaps = NSCharacterSet.whitespaceAndNewlineCharacterSet.mutableCopy;
     [gaps addCharactersInString:@"\uFFFC\u200B\u2028\u2029"];
-    NSArray *words = [s componentsSeparatedByCharactersInSet:gaps];
-    return [[words filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]]
-        componentsJoinedByString:@" "];
+    return [[s componentsSeparatedByCharactersInSet:gaps]
+        filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
+}
+static NSString *squash(NSString *s) {
+    return [s isKindOfClass:NSString.class] ? [words(s) componentsJoinedByString:@" "] : nil;
+}
+// Where the captured text is in the box's whole text. Web editors can count paragraph breaks
+// differently in the two, which shifts the range. Then the captured words must occur exactly
+// once, whatever the breaks between them.
+static NSRange locate(NSString *raw, NSString *text, NSRange at) {
+    if (NSMaxRange(at) <= raw.length && [[raw substringWithRange:at] isEqual:text])
+        return at;
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *word in words(text))
+        [parts addObject:[NSRegularExpression escapedPatternForString:word]];
+    NSRange none = NSMakeRange(NSNotFound, 0);
+    if (!parts.count)
+        return none;
+    NSString *pattern = [parts componentsJoinedByString:@"[\\s\\u00A0\\uFFFC\\u200B\\u2028\\u2029]+"];
+    NSArray *found = [[NSRegularExpression regularExpressionWithPattern:pattern options:0 error:nil]
+        matchesInString:raw
+                options:0
+                  range:NSMakeRange(0, raw.length)];
+    return found.count == 1 ? [found[0] range] : none;
 }
 // Polls the text box until it shows the rewrite. On failure, says what it saw instead; only a
 // category, never the text itself.
@@ -643,11 +752,21 @@ int sc_replace(const char *s) {
     NSRange at = whole ? NSMakeRange(0, before.length)
                        : NSMakeRange((NSUInteger)want.range.location, (NSUInteger)want.range.length);
     Boolean canSet = false;
-    if (!alwaysUnchanged || (!whole && !sc_valid(true)) || !focusReturned(want.pid, target, 1) ||
-        ![raw isKindOfClass:NSString.class] || ![raw isEqual:rawBefore] ||
-        NSMaxRange(at) > raw.length ||
-        ![[raw substringWithRange:at] isEqual:before])
+    if (!alwaysUnchanged || ![raw isKindOfClass:NSString.class] || ![raw isEqual:rawBefore])
         return replaceFailed("the text box changed during the edit");
+    if ((!whole && !sc_valid(true)) || !focusReturned(want.pid, target, 1))
+        return replaceFailed("the selection or focus changed during the edit");
+    NSRange place = locate(raw, before, at);
+    if (place.location == NSNotFound) {
+        os_log(logger(), "%lu selected units at %lu+%lu in a text of %lu", (unsigned long)before.length,
+               (unsigned long)at.location, (unsigned long)at.length, (unsigned long)raw.length);
+        return replaceFailed("the selected text is not in the text box as selected");
+    }
+    if (!NSEqualRanges(place, at) || ![[raw substringWithRange:place] isEqual:before]) {
+        // Found by its words, so without the space around it.
+        result = [result stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        at = place;
+    }
     if (AXUIElementIsAttributeSettable(field, kAXValueAttribute, &canSet) || !canSet)
         return replaceFailed("the text box accepts neither kind of edit");
     NSString *full = [raw stringByReplacingCharactersInRange:at withString:result];
@@ -695,7 +814,7 @@ bool sc_copy(const char *s) {
 @end
 
 static void showBadge(void) {
-    if (!observing || originalField || !sc_trusted(false))
+    if (!observing || originalField || !mayControl(front()))
         return;
     Selection sel = {0};
     const char *why = NULL;
@@ -762,7 +881,7 @@ void sc_observe(bool enabled) {
         observedApp = NULL;
     }
     pid_t pid = front();
-    if (!enabled || pid == getpid() || !sc_trusted(false) || AXObserverCreate(pid, changed, &observer))
+    if (!enabled || !mayControl(pid) || AXObserverCreate(pid, changed, &observer))
         return;
     observedApp = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(observedApp, .18);
@@ -775,9 +894,32 @@ void sc_observe(bool enabled) {
     CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), kCFRunLoopCommonModes);
 }
 
-void sc_setup(void (*onClick)(void), void (*onLost)(void)) {
+// Turning Spellcraft on in System Settings sends no public notification, so check for it for a
+// few minutes after sending the user there. Then start work at once, without a relaunch.
+static NSTimer *trustWatch;
+void sc_watch_trust(void) {
+    [trustWatch invalidate];
+    NSDate *stop = [NSDate dateWithTimeIntervalSinceNow:600];
+    trustWatch = [NSTimer scheduledTimerWithTimeInterval:1
+                                                 repeats:YES
+                                                   block:^(NSTimer *timer) {
+                                                     BOOL on = sc_trusted(false);
+                                                     if (!on && stop.timeIntervalSinceNow > 0)
+                                                         return;
+                                                     [timer invalidate];
+                                                     if (!on)
+                                                         return;
+                                                     enableAccessibility(front());
+                                                     sc_observe(observing);
+                                                     granted();
+                                                   }];
+    trustWatch.tolerance = .3;
+}
+
+void sc_setup(void (*onClick)(void), void (*onLost)(void), void (*onGranted)(void)) {
     trigger = onClick;
     lost = onLost;
+    granted = onGranted;
     [NSWorkspace.sharedWorkspace.notificationCenter
         addObserverForName:NSWorkspaceDidActivateApplicationNotification
                     object:nil

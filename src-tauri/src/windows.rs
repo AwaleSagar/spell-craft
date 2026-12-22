@@ -1,31 +1,40 @@
-//! Windows adapter for `desktop::Desktop`. Only Win32 edit controls with a
-//! readable selection are write targets. UI Automation selections are input-only.
+//! Windows adapter for `desktop::Desktop`. Replace writes to two kinds of field:
+//! Win32 edit controls, through their own messages, and text boxes in web pages,
+//! through Paste (see `uia`). Everything else is input-only.
 use crate::desktop::{Capture, Context, Desktop, Events, ReplaceOutcome};
 use crate::locks::Lock;
-use crate::ui::{MAIN, POPUP};
+use crate::ui::MAIN;
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
     sync::{Arc, Mutex, OnceLock},
+    thread::sleep,
     time::Duration,
 };
-use tauri::{tray::TrayIconBuilder, AppHandle, Manager, PhysicalPosition, WebviewWindow, Wry};
-use windows::Win32::{System::Com::*, UI::Accessibility::*};
+use tauri::{tray::TrayIconBuilder, AppHandle, Manager, WebviewWindow, Wry};
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
         Security::Credentials::*,
-        System::{DataExchange::*, Memory::*, Threading::*},
+        System::Threading::*,
         UI::{
+            Accessibility::{SetWinEventHook, HWINEVENTHOOK},
             Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
+            Input::KeyboardAndMouse::*,
             Shell::ShellExecuteW,
             WindowsAndMessaging::*,
         },
     },
 };
 
+#[path = "clipboard.rs"]
+mod clipboard;
+#[path = "uia.rs"]
+mod uia;
+
 pub const DEFAULT_SHORTCUT: &str = "Control+Shift+E";
+pub const DEFAULT_REPLACE_SHORTCUT: &str = "Control+Shift+U";
 pub const NEW_PROMPT_LABEL: &str = "New prompt…";
 
 // Dialogs need an owner window and the clipboard needs our popup's handle.
@@ -40,6 +49,7 @@ pub fn adapter() -> Arc<dyn Desktop> {
 impl Desktop for Win {
     fn setup(&self, app: &AppHandle, _floating: bool, _events: Events) {
         let _ = APP.set(app.clone());
+        watch_firefox();
     }
     fn tray_icon(&self, tray: TrayIconBuilder<Wry>) -> tauri::Result<TrayIconBuilder<Wry>> {
         Ok(tray.icon(tauri::image::Image::from_bytes(include_bytes!(
@@ -49,8 +59,20 @@ impl Desktop for Win {
     fn active(&self) -> bool {
         active()
     }
-    fn position(&self, popup: &WebviewWindow) {
-        position(popup)
+    fn place(&self, popup: &WebviewWindow, width: f64, height: f64) {
+        place(popup, width, height)
+    }
+    fn show_unfocused(&self, popup: &WebviewWindow) {
+        if let Ok(h) = popup.hwnd() {
+            unsafe { ShowWindow(h.0, SW_SHOWNOACTIVATE) };
+        }
+    }
+    fn hide(&self, popup: &WebviewWindow) {
+        crate::ui::check("hide the popup", popup.hide());
+        // Tauri does nothing for a window it did not show itself.
+        if let Ok(h) = popup.hwnd() {
+            unsafe { ShowWindow(h.0, SW_HIDE) };
+        }
     }
     fn accent_colors(&self) -> Option<[String; 2]> {
         accent_colors()
@@ -224,62 +246,58 @@ fn ask_key() -> Option<String> {
     }
 }
 
-fn copy(text: &str) -> bool {
-    if text.contains('\0') {
-        return false;
-    }
-    let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let Some(hwnd) = APP
-        .get()
-        .and_then(|a| a.get_webview_window(POPUP))
-        .and_then(|w| w.hwnd().ok())
-    else {
-        return false;
-    };
-    unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
-        if mem.is_null() {
-            return false;
-        }
-        let dst = GlobalLock(mem);
-        if dst.is_null() {
-            GlobalFree(mem);
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(data.as_ptr(), dst.cast(), data.len());
-        GlobalUnlock(mem);
-        let mut ok = false;
-        if OpenClipboard(hwnd.0) != 0 {
-            const CF_UNICODETEXT: u32 = 13;
-            ok = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, mem).is_null();
-            CloseClipboard();
-        }
-        // Only a successful SetClipboardData transfers ownership.
-        if !ok {
-            GlobalFree(mem);
-        }
-        ok
+#[cfg(test)]
+static TEST_POPUP: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(null_mut());
+fn popup() -> Option<HWND> {
+    #[cfg(test)]
+    return Some(TEST_POPUP.load(std::sync::atomic::Ordering::Relaxed)).filter(|p| !p.is_null());
+    #[cfg(not(test))]
+    {
+        let popup = APP.get()?.get_webview_window(crate::ui::POPUP)?;
+        popup.hwnd().ok().map(|h| h.0)
     }
 }
 
-fn position(w: &WebviewWindow) {
+fn copy(text: &str) -> bool {
+    popup().is_some_and(|owner| clipboard::copy(owner, text))
+}
+
+fn place(w: &WebviewWindow, width: f64, height: f64) {
     let Ok(p) = w.cursor_position() else {
         return;
     };
     let Ok(Some(m)) = w.monitor_from_point(p.x, p.y) else {
         return;
     };
-    let area = m.work_area();
-    let Ok(size) = w.outer_size() else {
+    let (Ok(hwnd), Ok(outer), Ok(inner)) = (w.hwnd(), w.outer_size(), w.inner_size()) else {
         return;
     };
-    let bound = |v: f64, start: i32, extent: u32, popup: u32| {
-        (v as i32 + 12).clamp(start, start + extent.saturating_sub(popup) as i32)
+    let area = m.work_area();
+    let scaled = |logical: f64, outer: u32, inner: u32| {
+        (logical * m.scale_factor()).round() as i32 + outer.saturating_sub(inner) as i32
     };
-    let _ = w.set_position(PhysicalPosition::new(
-        bound(p.x, area.position.x, area.size.width, size.width),
-        bound(p.y, area.position.y, area.size.height, size.height),
-    ));
+    let width = scaled(width, outer.width, inner.width);
+    let height = scaled(height, outer.height, inner.height);
+    let bound = |v: f64, start: i32, extent: u32, popup: i32| {
+        (v as i32 + 12).clamp(start, start + (extent as i32 - popup).max(0))
+    };
+    let x = bound(p.x, area.position.x, area.size.width, width);
+    let y = bound(p.y, area.position.y, area.size.height, height);
+    // Twice: moving to a display with another scale makes Windows resize it.
+    for _ in 0..2 {
+        unsafe {
+            SetWindowPos(
+                hwnd.0,
+                null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
 }
 
 fn pid(hwnd: HWND) -> u32 {
@@ -362,6 +380,51 @@ fn focus(root: HWND) -> Option<HWND> {
     Some(info.hwndFocus)
 }
 
+fn gecko(class: &str) -> bool {
+    class == "mozillawindowclass"
+}
+
+/// Firefox shares its text from the first request on, and until its focus next
+/// changes it does not say which text box has it. So ask as soon as Firefox comes
+/// to the front, not when the shortcut is pressed. Call on a thread with a
+/// message loop.
+fn watch_firefox() {
+    static ASKED: Mutex<u32> = Mutex::new(0);
+    fn look(window: HWND) {
+        let process = pid(window);
+        if gecko(&class_name(window)) && std::mem::replace(&mut *ASKED.guard(), process) != process
+        {
+            uia::wake(window as isize);
+        }
+    }
+    unsafe extern "system" fn changed(
+        _: HWINEVENTHOOK,
+        _: u32,
+        window: HWND,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: u32,
+    ) {
+        look(window)
+    }
+    unsafe {
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if hook.is_null() {
+            log::warn!("Cannot see when Firefox comes to the front");
+        }
+        look(GetForegroundWindow());
+    }
+}
+
 fn class_name(field: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(field, buf.as_mut_ptr(), buf.len() as i32) };
@@ -425,40 +488,14 @@ fn snapshot(root: HWND, field: HWND) -> Option<Edit> {
     })
 }
 
-// Use a separate COM apartment for other providers. Never infer a whole
-// document from an empty selection, especially in a browser or terminal.
-fn selection(process: u32) -> Option<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || unsafe {
-        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-            return;
-        }
-        let text = (|| {
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let field = automation.GetFocusedElement().ok()?;
-            if field.CurrentProcessId().ok()? as u32 != process
-                || field.CurrentIsPassword().ok()?.as_bool()
-            {
-                return None;
-            }
-            let pattern: IUIAutomationTextPattern =
-                field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-            let ranges = pattern.GetSelection().ok()?;
-            if ranges.Length().ok()? != 1 {
-                return None;
-            }
-            let text = ranges.GetElement(0).ok()?.GetText(20001).ok()?;
-            (text.len() <= 20000).then(|| text.to_string())
-        })();
-        CoUninitialize();
-        let _ = tx.send(text);
-    });
-    rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
-}
+// The window whose web text box `uia` is holding for Replace.
+static TARGET_PAGE: Mutex<Option<usize>> = Mutex::new(None);
 
 fn clear() {
     *TARGET_EDIT.guard() = None;
+    if TARGET_PAGE.guard().take().is_some() {
+        uia::clear();
+    }
 }
 fn capture() -> Option<Capture> {
     clear();
@@ -467,10 +504,13 @@ fn capture() -> Option<Capture> {
     if process == 0 || process == std::process::id() {
         return None;
     }
-    let ctx = context(process)?;
+    let mut ctx = context(process)?;
     let field = focus(root)?;
+    let mut page = false;
+    let selected;
     let (text, edit) = if let Some(e) = snapshot(root, field) {
-        let part = if e.start == e.end {
+        selected = e.start != e.end;
+        let part = if !selected {
             if !e.writable || e.text.len() > 20000 {
                 return None;
             }
@@ -491,16 +531,23 @@ fn capture() -> Option<Capture> {
         {
             return None;
         }
-        (selection(process)?, None)
+        let class = class_name(root);
+        let found = uia::capture(process, uia::web_window(&class), gecko(&class))?;
+        ctx.host = found.host;
+        page = found.writable;
+        selected = found.selected;
+        (found.text, None)
     };
     if unsafe { GetForegroundWindow() } != root || focus(root)? != field || text.contains('\0') {
         return None;
     }
-    let writable = edit.is_some();
+    let writable = edit.is_some() || page;
     *TARGET_EDIT.guard() = edit;
+    *TARGET_PAGE.guard() = page.then_some(root as usize);
     Some(Capture {
         text,
         context: ctx,
+        selected,
         writable,
     })
 }
@@ -522,11 +569,29 @@ fn unchanged(e: &Edit) -> bool {
     target && snapshot(root, field).as_ref() == Some(e)
 }
 fn valid() -> bool {
+    if let Some(root) = *TARGET_PAGE.guard() {
+        return (active() || unsafe { GetForegroundWindow() } == root as HWND) && uia::unchanged();
+    }
     TARGET_EDIT.guard().as_ref().is_none_or(unchanged)
 }
 
 fn replace(text: &str) -> ReplaceOutcome {
     use ReplaceOutcome::*;
+    let page = *TARGET_PAGE.guard();
+    if let Some(root) = page {
+        let outcome = popup().map_or(NotReplaced, |owner| {
+            paste(root as HWND, owner, text).unwrap_or_else(|why| {
+                log::info!("Not replaced: {why}");
+                NotReplaced
+            })
+        });
+        if outcome != Replaced {
+            if let Some(popup) = popup() {
+                unsafe { SetForegroundWindow(popup) };
+            }
+        }
+        return outcome;
+    }
     let Some(e) = TARGET_EDIT.guard().take() else {
         return NotReplaced;
     };
@@ -540,6 +605,74 @@ fn replace(text: &str) -> ReplaceOutcome {
         }
     }
     outcome
+}
+
+fn wait_until(tries: u32, done: impl Fn() -> bool) -> bool {
+    (0..tries).any(|i| {
+        if i > 0 {
+            sleep(Duration::from_millis(20));
+        }
+        done()
+    })
+}
+
+/// Writes to a web text box with Paste. It is the one edit that every browser and
+/// rich editor treats as the user's own, so formatting nearby survives and one Undo
+/// reverts it. The clipboard holds the rewrite only until the page has read it.
+fn paste(root: HWND, owner: HWND, text: &str) -> Result<ReplaceOutcome, &'static str> {
+    let in_front = || unsafe { GetForegroundWindow() } == root;
+    let held = |key: u16| unsafe { GetAsyncKeyState(key.into()) } < 0;
+    let modifier = || {
+        [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .into_iter()
+            .any(held)
+    };
+    if text.contains('\0') || !valid() {
+        return Err("the text box changed");
+    }
+    unsafe { SetForegroundWindow(root) };
+    // Our own window must be out of the way before asking what has focus: this
+    // thread is busy here and could not answer for it.
+    if !wait_until(50, in_front) {
+        return Err("could not return to the browser");
+    }
+    if !uia::select_again() {
+        return Err("could not select the original text again");
+    }
+    // A key the user still holds would turn Ctrl+V into another command.
+    if !wait_until(50, || !modifier()) {
+        return Err("a modifier key is held down");
+    }
+    let clipboard = clipboard::Borrowed::new(owner, text)?;
+    if !uia::ready() || !in_front() || modifier() || !clipboard.ours() {
+        return Err("the text box or clipboard changed");
+    }
+    let key = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let keys = [
+        key(VK_CONTROL, 0),
+        key(VK_V, 0),
+        key(VK_V, KEYEVENTF_KEYUP),
+        key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        return Err("Windows blocked the Paste");
+    }
+    // `clipboard` gives the previous contents back when it is dropped.
+    Ok(if uia::confirm(text) {
+        ReplaceOutcome::Replaced
+    } else {
+        ReplaceOutcome::Unconfirmed
+    })
 }
 
 fn write_edit(e: &Edit, text: &str) -> ReplaceOutcome {
@@ -588,12 +721,23 @@ fn write_edit(e: &Edit, text: &str) -> ReplaceOutcome {
     if message(field, EM_REPLACESEL, 1, replacement.as_ptr() as isize).is_none() {
         return Unconfirmed;
     }
-    if snapshot(e.root as HWND, field).is_some_and(|s| s.text == expected) {
+    // An app can be busy for a moment with the edit it just received.
+    let now = (0..6).find_map(|i| {
+        if i > 0 {
+            sleep(Duration::from_millis(50));
+        }
+        snapshot(e.root as HWND, field)
+    });
+    if now.is_some_and(|s| s.text == expected) {
         Replaced
     } else {
         Unconfirmed
     }
 }
+
+#[cfg(test)]
+#[path = "browser_test.rs"]
+mod browser_test;
 
 #[cfg(test)]
 mod tests {

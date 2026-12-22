@@ -15,6 +15,7 @@ import {
   MessageCircleQuestionMark,
   MousePointer2,
   Power,
+  Replace,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -36,10 +37,14 @@ import { windows } from "./platform";
 // Resolves to false when the backend refused the change (the error is shown).
 type Configure = (action: SettingAction, value?: string) => Promise<boolean>;
 function Shortcut({
-  settings: s,
+  value,
+  label,
+  action,
   configure,
 }: {
-  settings: Settings;
+  value: string;
+  label: string;
+  action: "shortcut" | "replace_shortcut";
   configure: Configure;
 }) {
   const [recording, setRecording] = useState(false);
@@ -54,7 +59,7 @@ function Shortcut({
   return (
     <button
       className={"shortcut " + (recording ? "active" : "")}
-      aria-label="Change keyboard shortcut"
+      aria-label={label}
       onClick={(e) => {
         e.currentTarget.focus();
         setRecording(true);
@@ -79,14 +84,12 @@ function Shortcut({
           .filter(Boolean)
           .join("+");
         setRecording(false);
-        void configure("shortcut", shortcut);
+        void configure(action, shortcut);
       }}
     >
       {recording
         ? "Type shortcut"
-        : s.shortcut
-            .split("+")
-            .map((k) => <kbd key={k}>{symbols[k] || k}</kbd>)}
+        : value.split("+").map((k) => <kbd key={k}>{symbols[k] || k}</kbd>)}
     </button>
   );
 }
@@ -432,8 +435,12 @@ export function Preferences() {
       title="Accessibility access"
       desc={
         s.access
-          ? "Spellcraft can read and replace selected text."
-          : "Allow Spellcraft to read and replace selected text."
+          ? "Covers all your apps. Some may not share text or accept edits."
+          : s.access_some
+            ? "On for chosen apps only. To cover every app, remove Spellcraft with −, add it with +, then click Override System Protections."
+            : s.access_scoped
+              ? "Add Spellcraft with +, then click Override System Protections, not Choose Apps. You do this once, for every app."
+              : "Turn Spellcraft on once to use it in all your apps. Missing from the list, or already on? Remove it with −, then add it with +."
       }
     >
       {s.access ? (
@@ -462,7 +469,34 @@ export function Preferences() {
         )
       }
     >
-      <Shortcut settings={s} configure={configure} />
+      <Shortcut
+        value={s.shortcut}
+        label="Change keyboard shortcut"
+        action="shortcut"
+        configure={configure}
+      />
+    </Row>
+  );
+  const replaceShortcut = (
+    <Row
+      icon={Replace}
+      title={windows ? "Replace instantly" : "Replace Instantly"}
+      desc={
+        s.replace_registered ? (
+          "Swaps the selected text for its rewrite without opening the popup. Press again to cancel."
+        ) : (
+          <span className="danger">
+            This shortcut is in use. Click it to record another.
+          </span>
+        )
+      }
+    >
+      <Shortcut
+        value={s.replace_shortcut}
+        label="Change instant replace shortcut"
+        action="replace_shortcut"
+        configure={configure}
+      />
     </Row>
   );
   const modelRow = (
@@ -587,6 +621,7 @@ export function Preferences() {
               <div className="group">
                 {access}
                 {shortcut}
+                {replaceShortcut}
                 {!windows && (
                   <Row
                     icon={MousePointer2}

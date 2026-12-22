@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+# makensis crashes with std::bad_alloc on macOS without a UTF-8 locale.
+export LC_ALL=en_US.UTF-8
 target=x86_64-pc-windows-gnu
 
 for tool in cargo rustup x86_64-w64-mingw32-gcc x86_64-w64-mingw32-windres makensis; do
