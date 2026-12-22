@@ -6,7 +6,7 @@ Run the signed `Spellcraft_<version>_x64-setup.exe` from [Releases](https://gith
 
 - Enter an OpenRouter API key in the native password dialog. Windows Credential Manager stores the key for this Windows account. Preferences live in `%APPDATA%\com.spellcraft.desktop\preferences.json`.
 - Select a draft and press **Ctrl+Shift+E**. Use the teal quill in the system tray for **Settings…**, **New prompt…**, or **Quit Spellcraft**. Change the shortcut, model, launch at login and rewrite options in Settings.
-- Use **Ctrl+1** through **Ctrl+4** for modes, **Ctrl+Enter** to submit manual input, and **Escape** to cancel. Retry sends the original request again and may consume more credits. Only Copy writes to the clipboard.
+- Use **Ctrl+1** through **Ctrl+4** for modes, **Ctrl+Enter** to submit manual input, and **Escape** to cancel. Retry asks for a different version. Fix asks the model to address warnings. Both can send the previous attempt and use more credits. Only Copy writes to the clipboard.
 - Standard Win32 edit controls support direct Replace when Spellcraft can confirm the same window, field, text and selection. An empty selection in a supported writable field sends the whole field up to 20,000 UTF-16 units. Password controls are excluded. A changed selection disables direct replacement.
 - Other apps can supply an explicit selection through Windows UI Automation. When a target cannot be verified, Replace moves the rewrite into the popup for editing. Use Copy to paste it yourself. If no text can be read, type or paste in the popup. Destination guesses on Windows use the executable name. Browser site detection and the optional floating selection button are macOS features.
 

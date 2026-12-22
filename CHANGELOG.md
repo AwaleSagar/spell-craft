@@ -8,7 +8,17 @@ for published downloads and [the release guide](docs/releasing.md) for the proce
 
 ### Added
 
+- Review individual edits in **Show changes**, apply several answers together, and remove answers to revise a rewrite.
+- The popup flags missing details, offers **Fix**, and masks recognized credentials before sending drafts. Copy and Replace restore matching placeholders.
+- Spellcraft can remember a different destination for each recognized website on macOS.
+- The evaluation tool supports repeated trials, follow-up answers and comparisons of downstream model responses.
+
 - Contributor setup, a pull request checklist and a release guide with checks for version consistency, release notes and installer checksums.
+
+### Fixed
+
+- On macOS, Replace can now use Antigravity’s Paste command when the Agent input ignores both direct edits. Spellcraft verifies the selection first and restores the previous clipboard unless you copied something new.
+- Spellcraft retries failed requests to enable editor accessibility after you grant access.
 
 ## [0.2.0] - 2026-12-21
 

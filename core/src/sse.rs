@@ -7,7 +7,22 @@
 //! - the stream must end with `[DONE]` or a "stop" finish reason;
 //! - the text must not be empty.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::prompt::{visible, GAPS_MARKER};
+
+/// The current phase of an OpenRouter SSE response stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum StreamPhase {
+    #[default]
+    Idle,
+    Thinking,
+    Writing,
+    Gaps,
+}
 
 /// Why a stream did not produce a complete response.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +52,7 @@ pub const MAX_TEXT: usize = 128 * 1024;
 pub struct Stream {
     pending: Vec<u8>,
     stopped: bool,
+    phase: StreamPhase,
     /// The text received so far.
     pub text: String,
     /// The cost OpenRouter reported, if any.
@@ -46,6 +62,10 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Returns the current phase of the response stream.
+    pub fn phase(&self) -> StreamPhase {
+        self.phase
+    }
     /// Feeds raw bytes. A chunk may split a UTF-8 character or hold several
     /// events. Returns true once `[DONE]` arrives.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<bool, StreamError> {
@@ -100,11 +120,24 @@ impl Stream {
                 return Err(StreamError::Provider(message.into()));
             }
         }
-        if let Some(text) = choice["delta"]["content"].as_str() {
+        let delta = &choice["delta"];
+        let has_reasoning = delta["reasoning"].as_str().is_some_and(|s| !s.is_empty())
+            || delta["reasoning_content"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+        if has_reasoning && self.phase == StreamPhase::Idle {
+            self.phase = StreamPhase::Thinking;
+        }
+        if let Some(text) = delta["content"].as_str() {
             if self.text.len().saturating_add(text.len()) > MAX_TEXT {
                 return Err(StreamError::TooLong);
             }
             self.text.push_str(text);
+            if self.text.contains(GAPS_MARKER) {
+                self.phase = StreamPhase::Gaps;
+            } else if self.phase != StreamPhase::Gaps && !visible(&self.text).is_empty() {
+                self.phase = StreamPhase::Writing;
+            }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
             if reason != "stop" {
@@ -239,5 +272,50 @@ mod tests {
         let newlines = vec![b'\n'; 64 * 1024];
         assert_eq!(s.feed(&newlines), Ok(false));
         assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn phase_transitions_from_idle_through_thinking_writing_and_gaps() {
+        let mut s = Stream::default();
+        assert_eq!(s.phase(), StreamPhase::Idle);
+
+        // Reasoning delta moves Idle -> Thinking.
+        s.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"planning\"}}]}\n")
+            .unwrap();
+        assert_eq!(s.phase(), StreamPhase::Thinking);
+
+        // Visible content moves Thinking -> Writing.
+        s.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"Rewrite.\"}}]}\n")
+            .unwrap();
+        assert_eq!(s.phase(), StreamPhase::Writing);
+
+        // Partial marker stays in Writing.
+        s.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"\\n<<<GA\"}}]}\n")
+            .unwrap();
+        assert_eq!(s.phase(), StreamPhase::Writing);
+
+        // Completing the marker moves Writing -> Gaps.
+        s.feed(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"PS>>>\\nTone | formal | casual\"}}]}\n",
+        )
+        .unwrap();
+        assert_eq!(s.phase(), StreamPhase::Gaps);
+
+        // Stray reasoning delta never regresses phase.
+        s.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"trailing\"}}]}\n")
+            .unwrap();
+        assert_eq!(s.phase(), StreamPhase::Gaps);
+    }
+
+    #[test]
+    fn reasoning_content_alias_triggers_thinking_and_serializes_snake_case() {
+        let mut s = Stream::default();
+        s.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n")
+            .unwrap();
+        assert_eq!(s.phase(), StreamPhase::Thinking);
+        assert_eq!(
+            serde_json::to_value(StreamPhase::Thinking).unwrap(),
+            serde_json::json!("thinking")
+        );
     }
 }

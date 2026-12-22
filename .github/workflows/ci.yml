@@ -239,6 +239,12 @@ jobs:
       - name: App tests (macOS, including TS bindings check)
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
+      - name: Exercise macOS selection replacement with a private pasteboard
+        run: |
+          clang -fobjc-arc -fblocks -framework AppKit -framework ApplicationServices -framework Security \
+            tests/macos/replace.m -o "$RUNNER_TEMP/test-replace"
+          "$RUNNER_TEMP/test-replace"
+
   tauri-windows:
     name: Tauri (Windows)
     runs-on: windows-latest

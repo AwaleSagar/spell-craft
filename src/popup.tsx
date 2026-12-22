@@ -1,17 +1,19 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   LoaderCircle,
   LockKeyhole,
   RefreshCw,
   Settings as Gear,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import { Wordmark } from "./components";
-import { diffWords } from "./diff";
+import { composeHunks, diffHunks } from "./diff";
 import { modeList, modeNames, profileNames } from "./domain";
-import { LINT_TIP, needsTip } from "./lint";
+import { analyzeDraft, type LintHint } from "./lint";
 import {
   act,
   getStatus,
@@ -22,8 +24,22 @@ import {
   type PopupAction,
   type Profile,
   type View,
+  type Violation,
 } from "./ipc";
 import { windows } from "./platform";
+
+function formatViolation(w: Violation): string {
+  switch (w.kind) {
+    case "dropped_anchor":
+      return `Missing "${w.anchor}"`;
+    case "not_shorter":
+      return "Not shorter";
+    case "polish_over_expanded":
+      return "Expanded too much";
+    case "disallowed_gaps":
+      return "Unexpected questions";
+  }
+}
 
 function DestinationMenu({
   profile,
@@ -151,69 +167,101 @@ const clip = (label: string) => [...label].slice(0, 40).join("");
 function Gaps({
   gaps,
   clarifications,
+  staged,
   clarify,
+  onStage,
 }: {
   gaps: Gap[];
   clarifications: Clarification[];
+  staged: Record<string, string>;
   clarify: (label: string, answer: string) => void;
+  onStage: (label: string, answer: string) => void;
 }) {
   const [other, setOther] = useState<string>();
   const [answer, setAnswer] = useState("");
+  const batch = gaps.length > 1;
   const applied = (label: string, option: string) =>
     clarifications.some((c) => c.label === clip(label) && c.answer === option);
+  const pick = (label: string, value: string) => {
+    const key = clip(label);
+    if (batch) onStage(key, value);
+    else clarify(key, value);
+  };
   return (
     <div className="gaps">
-      {gaps.map((g) => (
-        <div className="gap" key={g.label} role="group" aria-label={g.label}>
-          <span className="gap-label" aria-hidden>
-            {g.label}
-          </span>
-          {g.options.map((o) => (
-            <button
-              key={o}
-              className="chip"
-              aria-pressed={applied(g.label, o)}
-              onClick={() => clarify(clip(g.label), o)}
-            >
-              {o}
-            </button>
-          ))}
-          {other === g.label ? (
-            <input
-              autoFocus
-              className="chip-input"
-              aria-label={`Other answer for ${g.label}`}
-              placeholder="Your answer"
-              maxLength={200}
-              value={answer}
-              onChange={(e) => setAnswer(e.target.value)}
-              onBlur={() => !answer.trim() && setOther(undefined)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && answer.trim()) {
-                  e.preventDefault();
-                  clarify(clip(g.label), answer.trim());
-                  setOther(undefined);
-                } else if (e.key === "Escape") {
-                  // Closes the field only, not the popup.
-                  e.stopPropagation();
-                  setOther(undefined);
-                }
-              }}
-            />
-          ) : (
-            <button
-              className="chip other"
-              aria-label={`Other answer for ${g.label}…`}
-              onClick={() => {
-                setAnswer("");
-                setOther(g.label);
-              }}
-            >
-              Other…
-            </button>
-          )}
-        </div>
-      ))}
+      {gaps.map((g) => {
+        const key = clip(g.label);
+        const stagedVal =
+          batch && Object.hasOwn(staged, key) ? staged[key] : undefined;
+        const hasCustomStaged =
+          stagedVal !== undefined && !g.options.includes(stagedVal);
+        return (
+          <div className="gap" key={g.label} role="group" aria-label={g.label}>
+            <span className="gap-label" aria-hidden>
+              {g.label}
+            </span>
+            {g.options.map((o) => {
+              const isStaged = stagedVal === o;
+              const isApplied = applied(g.label, o);
+              return (
+                <button
+                  key={o}
+                  className="chip"
+                  aria-pressed={isStaged || isApplied}
+                  data-staged={isStaged ? "true" : undefined}
+                  onClick={() => pick(g.label, o)}
+                >
+                  {o}
+                </button>
+              );
+            })}
+            {hasCustomStaged && (
+              <button
+                className="chip"
+                aria-pressed={true}
+                data-staged="true"
+                onClick={() => onStage(key, stagedVal)}
+              >
+                {stagedVal}
+              </button>
+            )}
+            {other === g.label ? (
+              <input
+                autoFocus
+                className="chip-input"
+                aria-label={`Other answer for ${g.label}`}
+                placeholder="Your answer"
+                maxLength={200}
+                value={answer}
+                onChange={(e) => setAnswer(e.target.value)}
+                onBlur={() => !answer.trim() && setOther(undefined)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && answer.trim()) {
+                    e.preventDefault();
+                    pick(g.label, answer.trim());
+                    setOther(undefined);
+                  } else if (e.key === "Escape") {
+                    // Closes the field only, not the popup.
+                    e.stopPropagation();
+                    setOther(undefined);
+                  }
+                }}
+              />
+            ) : (
+              <button
+                className="chip other"
+                aria-label={`Other answer for ${g.label}…`}
+                onClick={() => {
+                  setAnswer("");
+                  setOther(g.label);
+                }}
+              >
+                Other…
+              </button>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -243,7 +291,9 @@ export function Popup() {
   const [draft, write] = useState("");
   const [copied, copy] = useState(false);
   const [error, fail] = useState("");
-  const [tip, setTip] = useState(false);
+  const [hint, setHint] = useState<LintHint | null>(null);
+  const [rejected, setRejected] = useState<Set<number>>(() => new Set());
+  const [staged, setStaged] = useState<Record<string, string>>({});
   const [changes, showChanges] = useState(() => {
     try {
       return localStorage.getItem(DIFF_KEY) === "true";
@@ -255,6 +305,8 @@ export function Popup() {
   const input = useRef<HTMLTextAreaElement>(null);
   const current = useRef<View>(undefined);
   current.current = view;
+  const stagedRef = useRef(staged);
+  stagedRef.current = staged;
   useEffect(() => {
     const focusInput = () => input.current?.focus();
     window.addEventListener("focus", focusInput);
@@ -285,6 +337,14 @@ export function Popup() {
     void action("profile", p);
     if (current.current?.phase === "input") input.current?.focus();
   };
+  const submitStaged = () => {
+    const items = Object.entries(stagedRef.current).map(([label, answer]) => ({
+      label,
+      answer,
+    }));
+    if (items.length === 0) return;
+    void action("clarify_batch", JSON.stringify(items));
+  };
   useEffect(() => {
     // A rewrite swapped into the popup (Replace with no target) arrives as an
     // input view that already carries text; start editing from it.
@@ -295,20 +355,31 @@ export function Popup() {
     if (id === undefined) return;
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") void action("dismiss");
-      const n = Number(e.key);
+      const mod = windows ? e.ctrlKey && !e.metaKey : e.metaKey && !e.ctrlKey;
       if (
-        (windows ? e.ctrlKey && !e.metaKey : e.metaKey && !e.ctrlKey) &&
+        mod &&
         !e.altKey &&
         !e.shiftKey &&
-        n >= 1 &&
-        n <= 4
+        e.key === "Enter" &&
+        current.current?.phase === "ready" &&
+        Object.keys(stagedRef.current).length > 0
       ) {
+        e.preventDefault();
+        submitStaged();
+        return;
+      }
+      const n = Number(e.key);
+      if (mod && !e.altKey && !e.shiftKey && n >= 1 && n <= 4) {
         e.preventDefault();
         chooseMode(modeList[n - 1]);
       }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
+  }, [id]);
+  useEffect(() => {
+    setRejected(new Set());
+    setStaged({});
   }, [id]);
   useEffect(() => {
     if (!view?.phase || view.manual || view.lost) return;
@@ -320,25 +391,65 @@ export function Popup() {
       output.current.scrollTop = output.current.scrollHeight;
     if (output.current && view?.phase === "ready") output.current.scrollTop = 0;
   }, [view?.text, view?.phase]);
-  // Local lint, shown once typing pauses and hidden as soon as it no longer applies.
+  // Local pre-flight analysis: secret warnings appear immediately; mode/clarity
+  // hints appear once typing pauses and hide as soon as they no longer apply.
+  const liveHint = useMemo(
+    () =>
+      view?.phase === "input"
+        ? analyzeDraft(draft, view.profile, view.mode)
+        : null,
+    [draft, view?.phase, view?.profile, view?.mode],
+  );
   useEffect(() => {
-    if (view?.phase !== "input" || !needsTip(draft)) {
-      setTip(false);
+    if (!liveHint) {
+      setHint(null);
       return;
     }
-    const timer = setTimeout(() => setTip(true), 400);
+    if (liveHint.kind === "secret") {
+      setHint(liveHint);
+      return;
+    }
+    const timer = setTimeout(() => setHint(liveHint), 400);
     return () => clearTimeout(timer);
-  }, [draft, view?.phase]);
+  }, [liveHint]);
   const canDiff = view?.phase === "ready" && !!view.original.trim();
-  const parts = useMemo(
-    () => (canDiff && changes ? diffWords(view.original, view.text) : null),
-    [canDiff, changes, view?.original, view?.text],
+  const hunks = useMemo(
+    () =>
+      canDiff && (changes || rejected.size > 0)
+        ? diffHunks(view.original, view.text)
+        : null,
+    [canDiff, changes, rejected.size, view?.original, view?.text],
+  );
+  const composed = useMemo(
+    () => (hunks && rejected.size > 0 ? composeHunks(hunks, rejected) : ""),
+    [hunks, rejected],
   );
   if (!view?.phase) return null;
-  const { phase, replace, lost, gaps, clarifications } = view;
+  const { phase, replace, lost, gaps, clarifications, warnings } = view;
   const showGaps = phase === "ready" && gaps.length > 0;
   const showPills =
     phase !== "input" && phase !== "error" && clarifications.length > 0;
+  const stagedCount = Object.keys(staged).length;
+  const hasWarnings = phase === "ready" && warnings.length > 0;
+  const hasSecrets = phase === "ready" && view.masked_secrets > 0;
+  const hasReverted = phase === "ready" && rejected.size > 0 && hunks !== null;
+  const showMeta = hasWarnings || hasSecrets || hasReverted;
+  const toggleHunk = (hunkId: number) => {
+    setRejected((prev) => {
+      const next = new Set(prev);
+      if (next.has(hunkId)) next.delete(hunkId);
+      else next.add(hunkId);
+      return next;
+    });
+  };
+  const stageAnswer = (label: string, answer: string) => {
+    setStaged((prev) => {
+      const next = { ...prev };
+      if (next[label] === answer) delete next[label];
+      else next[label] = answer;
+      return next;
+    });
+  };
   const toggleChanges = () => {
     const next = !changes;
     showChanges(next);
@@ -348,6 +459,14 @@ export function Popup() {
       // The choice then lasts only while the popup is open.
     }
   };
+  const streamStatus =
+    phase === "streaming" && !view.text
+      ? view.stream_phase === "thinking"
+        ? "Thinking…"
+        : view.stream_phase === "gaps"
+          ? "Finding questions…"
+          : null
+      : null;
   return (
     <main className="popup">
       <header data-tauri-drag-region>
@@ -377,6 +496,47 @@ export function Popup() {
         />
         <Modes mode={view.mode} choose={chooseMode} />
       </div>
+      {showMeta && (
+        <div className="meta-bar">
+          {hasWarnings && (
+            <div className="warnings" role="status">
+              {warnings.map((w, i) => (
+                <span className="badge warning" key={i}>
+                  <AlertTriangle size={11} />
+                  {formatViolation(w)}
+                </span>
+              ))}
+              <button
+                type="button"
+                className="meta-action"
+                onClick={() => void action("repair", "")}
+              >
+                Fix
+              </button>
+            </div>
+          )}
+          {hasSecrets && (
+            <span className="badge secret">
+              <ShieldCheck size={11} />
+              {view.masked_secrets} secret
+              {view.masked_secrets === 1 ? "" : "s"} masked · Copy restores
+              placeholders
+            </span>
+          )}
+          {hasReverted && (
+            <div className="reverted-bar">
+              <span className="reverted-count">{rejected.size} reverted</span>
+              <button
+                type="button"
+                className="meta-action"
+                onClick={() => setRejected(new Set())}
+              >
+                Reset
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {phase === "input" ? (
         <textarea
           ref={input}
@@ -402,18 +562,41 @@ export function Popup() {
         </div>
       ) : (
         <div className="output" ref={output}>
-          {parts
-            ? parts.map((p, i) =>
-                p.kind === "add" ? (
-                  <ins key={i}>{p.text}</ins>
-                ) : p.kind === "del" ? (
-                  <del key={i}>{p.text}</del>
-                ) : (
-                  <Fragment key={i}>{p.text}</Fragment>
-                ),
-              )
-            : view.text}
-          {phase === "streaming" && <span className="cursor" />}
+          {changes && hunks ? (
+            hunks.map((h) => {
+              if (h.kind === "same") {
+                return <Fragment key={h.id}>{h.after}</Fragment>;
+              }
+              const isReverted = rejected.has(h.id);
+              return (
+                <button
+                  key={h.id}
+                  type="button"
+                  className="hunk"
+                  aria-pressed={!isReverted}
+                  data-reverted={isReverted ? "true" : undefined}
+                  title={
+                    isReverted
+                      ? "Click to restore change"
+                      : "Click to revert change"
+                  }
+                  onClick={() => toggleHunk(h.id)}
+                >
+                  {h.before && <del>{h.before}</del>}
+                  {h.after && <ins>{h.after}</ins>}
+                </button>
+              );
+            })
+          ) : composed ? (
+            composed
+          ) : streamStatus ? (
+            <span className="stream-status">{streamStatus}</span>
+          ) : (
+            view.text
+          )}
+          {phase === "streaming" && !streamStatus && (
+            <span className="cursor" />
+          )}
         </div>
       )}
       {(showGaps || showPills) && (
@@ -423,27 +606,54 @@ export function Popup() {
             <ul className="pills" aria-label="Applied answers">
               {clarifications.map((c) => (
                 <li key={c.label}>
-                  {c.label}: {c.answer}
+                  <span className="pill-text">
+                    {c.label}: {c.answer}
+                  </span>
+                  <button
+                    type="button"
+                    className="pill-remove"
+                    aria-label={`Remove ${c.label}`}
+                    onClick={() => void action("unclarify", c.label)}
+                  >
+                    ×
+                  </button>
                 </li>
               ))}
             </ul>
           )}
           {showGaps && (
             <Gaps
-              key={`${id}.${view.revision}`}
+              key={id}
               gaps={gaps}
               clarifications={clarifications}
+              staged={staged}
               clarify={(label, answer) =>
                 void action("clarify", JSON.stringify({ label, answer }))
               }
+              onStage={stageAnswer}
             />
           )}
         </section>
       )}
-      {phase === "input" && tip && !error && (
-        <p className="lost" role="status">
-          {LINT_TIP}
-        </p>
+      {phase === "input" && hint && !error && (
+        <div
+          className={
+            hint.kind === "secret" ? "lost lint-bar secret" : "lost lint-bar"
+          }
+          role="status"
+        >
+          <span className="lint-message">{hint.message}</span>
+          {hint.action?.mode && (
+            <button
+              type="button"
+              className="lint-action"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => chooseMode(hint.action!.mode!)}
+            >
+              {hint.action.label}
+            </button>
+          )}
+        </div>
       )}
       {(error || (lost && phase === "ready")) && (
         <p role="status" className="lost">
@@ -474,7 +684,9 @@ export function Popup() {
           <>
             <span className="note">
               <LoaderCircle size={13} className="spin" />
-              Enhancing…
+              {view.text && view.stream_phase === "gaps"
+                ? "Finding questions…"
+                : "Enhancing…"}
             </span>
             <button className="push" onClick={() => action("dismiss")}>
               Cancel
@@ -507,9 +719,20 @@ export function Popup() {
               </button>
             ) : (
               <>
+                {phase === "ready" && stagedCount > 0 && (
+                  <button
+                    className="push default"
+                    title={`Apply ${stagedCount} staged answer${stagedCount === 1 ? "" : "s"} (${windows ? "Ctrl+Enter" : "⌘↩"})`}
+                    onClick={submitStaged}
+                  >
+                    Apply {stagedCount}
+                  </button>
+                )}
                 <button
-                  className={replace ? "push" : "push default"}
-                  onClick={() => action("copy")}
+                  className={
+                    stagedCount > 0 ? "push" : replace ? "push" : "push default"
+                  }
+                  onClick={() => action("copy", composed)}
                 >
                   {copied ? "Copied" : "Copy"}
                 </button>
@@ -517,13 +740,21 @@ export function Popup() {
                   // In place when Spellcraft has a safe target; otherwise the
                   // rewrite replaces the prompt in this popup for further editing.
                   <button
-                    className={replace ? "push default" : "push"}
+                    className={
+                      stagedCount > 0
+                        ? "push"
+                        : replace
+                          ? "push default"
+                          : "push"
+                    }
                     title={
                       replace
                         ? "Replace the selected text with this rewrite"
                         : "Replace your prompt here with this rewrite to keep editing"
                     }
-                    onClick={() => action(replace ? "replace" : "swap")}
+                    onClick={() =>
+                      action(replace ? "replace" : "swap", composed)
+                    }
                   >
                     Replace
                   </button>

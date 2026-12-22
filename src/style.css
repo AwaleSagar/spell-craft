@@ -31,6 +31,7 @@
   --panel-line: rgb(0 0 0 / 0.12);
   --green: #1f9d3a;
   --red: #d70015;
+  --amber: #b25000;
   color: var(--label);
 }
 @media (prefers-color-scheme: dark) {
@@ -57,6 +58,7 @@
     --panel-line: rgb(255 255 255 / 0.16);
     --green: #32d74b;
     --red: #ff6961;
+    --amber: #ffd60a;
   }
 }
 /* WebKit exposes the accent color chosen in System Settings. */
@@ -689,7 +691,7 @@ main.popup {
   box-shadow: var(--control-shadow);
 }
 
-/* Popup: changes view */
+/* Popup: changes view and interactive hunk review */
 .output ins {
   text-decoration: none;
   border-radius: 2px;
@@ -699,6 +701,128 @@ main.popup {
   color: var(--secondary);
   text-decoration: line-through;
   text-decoration-color: var(--red);
+}
+.output .hunk {
+  display: inline;
+  white-space: inherit;
+  padding: 0 1px;
+  border-radius: 3px;
+  cursor: pointer;
+  vertical-align: baseline;
+  text-align: inherit;
+}
+.output .hunk:hover {
+  background: var(--hover);
+}
+.output .hunk del + ins {
+  margin-left: 2px;
+}
+.output .hunk[data-reverted="true"] del {
+  color: var(--label);
+  text-decoration: none;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+}
+.output .hunk[data-reverted="true"] ins {
+  color: var(--tertiary);
+  background: none;
+  text-decoration: line-through;
+  text-decoration-color: var(--tertiary);
+}
+.stream-status {
+  color: var(--secondary);
+}
+
+/* Popup: compact meta strip (warnings, masked secrets, reverted count) */
+.meta-bar {
+  max-height: 62px;
+  overflow-y: auto;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 16px 8px;
+}
+.warnings,
+.reverted-bar {
+  min-width: 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.reverted-bar {
+  margin-left: auto;
+}
+.reverted-count {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 9px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.badge.warning {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+.badge.secret {
+  color: var(--secondary);
+  background: var(--hover);
+}
+.meta-action {
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--label);
+  background: var(--control);
+  box-shadow: var(--control-shadow);
+}
+.meta-action:hover {
+  background: var(--control-pressed);
+}
+
+/* Popup: smart pre-flight lint bar */
+.lint-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.lint-bar.secret {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
+}
+.lint-message {
+  flex: 1;
+  min-width: 0;
+}
+.lint-action {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--label);
+  background: var(--control);
+  box-shadow: var(--control-shadow);
+}
+.lint-action:hover {
+  background: var(--control-pressed);
 }
 
 /* Popup: clarifying questions and applied answers.
@@ -773,6 +897,11 @@ main.popup {
   background: var(--accent);
   color: var(--accent-text);
 }
+.chip[data-staged="true"] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--control));
+  color: var(--label);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
 .chip.other {
   background: none;
   box-shadow: none;
@@ -795,16 +924,34 @@ main.popup {
   list-style: none;
 }
 .pills li {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   max-width: 100%;
-  padding: 0 7px;
+  padding: 0 4px 0 7px;
   border-radius: 9px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-size: 11px;
   line-height: 18px;
   color: var(--secondary);
   background: var(--hover);
+}
+.pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill-remove {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--secondary);
+}
+.pill-remove:hover {
+  background: var(--control-pressed);
+  color: var(--label);
 }
 
 /* Preserve selection and switch state when Windows replaces brand colors. */

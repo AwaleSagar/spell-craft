@@ -26,7 +26,21 @@ use ts_rs::TS;
 /// the keychain. Files without a version are version 0.
 pub const VERSION: u32 = 1;
 
-/// The destination the user picked for an app, remembered by bundle id.
+/// Key under which a destination override is stored in `Prefs::overrides`.
+/// Uses `"{bundle}@{host}"` when a site host is known, otherwise `bundle`.
+pub fn override_key(bundle: &str, host: &str) -> String {
+    let bundle = bundle.trim();
+    let host = host.trim();
+    if bundle.is_empty() {
+        String::new()
+    } else if host.is_empty() {
+        bundle.to_owned()
+    } else {
+        format!("{bundle}@{host}")
+    }
+}
+
+/// The destination the user picked for an app (or app+site), remembered by override key.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 pub struct Override {
     pub profile: Profile,
@@ -100,12 +114,21 @@ impl Default for Prefs {
     }
 }
 impl Prefs {
-    /// A remembered destination for the app wins over the built-in guess.
+    /// A remembered destination for the app (or app+site) wins over the built-in guess.
+    /// Checks `bundle@host` first, then `bundle`, then `prompt::profile_for(bundle, host)`.
     pub fn profile_for(&self, bundle: &str, host: &str) -> Profile {
-        match self.overrides.get(bundle) {
-            Some(o) if !bundle.is_empty() => o.profile,
-            _ => prompt::profile_for(bundle, host),
+        if !bundle.is_empty() {
+            if !host.is_empty() {
+                let scoped = override_key(bundle, host);
+                if let Some(o) = self.overrides.get(&scoped) {
+                    return o.profile;
+                }
+            }
+            if let Some(o) = self.overrides.get(bundle) {
+                return o.profile;
+            }
         }
+        prompt::profile_for(bundle, host)
     }
     pub fn mode_for(&self, profile: Profile) -> Mode {
         self.modes
@@ -414,6 +437,52 @@ mod tests {
         assert_eq!(p.mode_for(Profile::Coding), Mode::Clarify);
         p.modes.insert(Profile::Coding, Mode::Spec);
         assert_eq!(p.mode_for(Profile::Coding), Mode::Spec);
+    }
+
+    #[test]
+    fn site_scoped_overrides_take_precedence_and_fall_back_to_bundle() {
+        assert_eq!(
+            override_key("com.google.Chrome", "chatgpt.com"),
+            "com.google.Chrome@chatgpt.com"
+        );
+        assert_eq!(override_key("com.google.Chrome", ""), "com.google.Chrome");
+        assert_eq!(override_key("", "chatgpt.com"), "");
+
+        let mut p = Prefs::default();
+        // Bundle-only override (backward-compatible v1 format) applies to any host.
+        p.overrides.insert(
+            "com.google.Chrome".into(),
+            Override {
+                profile: Profile::Coding,
+                app: "Google Chrome".into(),
+            },
+        );
+        assert_eq!(
+            p.profile_for("com.google.Chrome", "chatgpt.com"),
+            Profile::Coding
+        );
+        assert_eq!(
+            p.profile_for("com.google.Chrome", "github.com"),
+            Profile::Coding
+        );
+
+        // Site-scoped override wins for its host, while other hosts fall back to bundle.
+        p.overrides.insert(
+            override_key("com.google.Chrome", "chatgpt.com"),
+            Override {
+                profile: Profile::Human,
+                app: "Google Chrome (chatgpt.com)".into(),
+            },
+        );
+        assert_eq!(
+            p.profile_for("com.google.Chrome", "chatgpt.com"),
+            Profile::Human
+        );
+        assert_eq!(
+            p.profile_for("com.google.Chrome", "github.com"),
+            Profile::Coding
+        );
+        assert_eq!(p.profile_for("com.google.Chrome", ""), Profile::Coding);
     }
 
     #[test]

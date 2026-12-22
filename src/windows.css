@@ -117,7 +117,9 @@
   & .count,
   & .gap-label,
   & .lost,
-  & .pills li {
+  & .pills li,
+  & .badge,
+  & .reverted-count {
     font-size: 12px;
     line-height: 16px;
   }
@@ -269,9 +271,15 @@
   }
   & .popup footer {
     height: 52px;
+    gap: 6px;
   }
   & .popup .push {
-    min-width: 64px;
+    min-width: 56px;
+    padding: 0 10px;
+  }
+  & .meta-action,
+  & .lint-action {
+    border-radius: 4px;
   }
   & .popup textarea:focus {
     box-shadow: inset 0 -2px var(--accent);

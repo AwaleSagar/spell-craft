@@ -6,9 +6,9 @@ use serde::Serialize;
 use serde_json::Value;
 use spellcraft_core::{
     prompt,
-    sse::{Stream, StreamError},
+    sse::{Stream, StreamError, StreamPhase},
 };
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 use ts_rs::TS;
 
 const COMPLETIONS: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -20,6 +20,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 const REWRITE_LIMIT: Duration = Duration::from_secs(300);
 const CREDITS_LIMIT: Duration = Duration::from_secs(15);
 const MAX_CREDITS_BODY: usize = 64 * 1024;
+/// Brief pause before a single pre-token retry on HTTP 429/502/503.
+const RETRY_BACKOFF: Duration = Duration::from_millis(600);
 
 fn failure(status: u16) -> &'static str {
     match status {
@@ -104,43 +106,141 @@ impl OpenRouter {
 }
 
 impl Rewriter for OpenRouter {
-    fn rewrite(&self, key: String, payload: Value, update: Update) -> BoxFuture<Outcome> {
+    fn rewrite(
+        &self,
+        key: String,
+        payload: Value,
+        fallback_without_reasoning: Option<Value>,
+        update: Update,
+    ) -> BoxFuture<Outcome> {
         let client = self.client();
-        Box::pin(async move { enhance(client?, key, payload, update).await })
+        Box::pin(
+            async move { enhance(client?, key, payload, fallback_without_reasoning, update).await },
+        )
+    }
+}
+
+enum SendOutcome {
+    Ok(Body),
+    HttpStatus(u16),
+}
+
+enum Body {
+    Http(reqwest::Response),
+    #[cfg(test)]
+    Fake(std::collections::VecDeque<Result<Vec<u8>, &'static str>>),
+}
+
+impl Body {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+        match self {
+            Body::Http(response) => response
+                .chunk()
+                .await
+                .map(|opt| opt.map(|b| b.to_vec()))
+                .map_err(|e| {
+                    log::warn!("OpenRouter stream broke: {e}");
+                    "Connection interrupted. Please retry."
+                }),
+            #[cfg(test)]
+            Body::Fake(chunks) => match chunks.pop_front() {
+                Some(Ok(bytes)) => Ok(Some(bytes)),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            },
+        }
     }
 }
 
 /// Streams a rewrite for `payload` (built by `prompt::payload`). `update` receives the
-/// visible text so far, and is called only when it changes.
-async fn enhance(client: reqwest::Client, key: String, payload: Value, update: Update) -> Outcome {
-    let mut response = client
-        .post(COMPLETIONS)
-        .timeout(REWRITE_LIMIT)
-        .bearer_auth(key)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            log::warn!("OpenRouter request failed: {e}");
-            OFFLINE
-        })?;
-    if !response.status().is_success() {
-        log::warn!("OpenRouter answered {}", response.status());
-        return Err(failure(response.status().as_u16()));
-    }
+/// visible text so far and the current `StreamPhase`, and is called only when either changes.
+async fn enhance(
+    client: reqwest::Client,
+    key: String,
+    payload: Value,
+    fallback_without_reasoning: Option<Value>,
+    update: Update,
+) -> Outcome {
+    enhance_with(
+        |body| {
+            let client = client.clone();
+            let key = key.clone();
+            async move {
+                let response = client
+                    .post(COMPLETIONS)
+                    .timeout(REWRITE_LIMIT)
+                    .bearer_auth(key)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        log::warn!("OpenRouter request failed: {e}");
+                        OFFLINE
+                    })?;
+                if !response.status().is_success() {
+                    return Ok(SendOutcome::HttpStatus(response.status().as_u16()));
+                }
+                Ok(SendOutcome::Ok(Body::Http(response)))
+            }
+        },
+        payload,
+        fallback_without_reasoning,
+        RETRY_BACKOFF,
+        update,
+    )
+    .await
+}
+
+async fn enhance_with<F, Fut>(
+    mut send: F,
+    payload: Value,
+    mut fallback_without_reasoning: Option<Value>,
+    backoff: Duration,
+    update: Update,
+) -> Outcome
+where
+    F: FnMut(Value) -> Fut,
+    Fut: Future<Output = Result<SendOutcome, &'static str>>,
+{
+    let mut current_payload = payload;
+    let mut retried_transient = false;
+    let mut body = loop {
+        match send(current_payload.clone()).await? {
+            SendOutcome::Ok(stream) => break stream,
+            SendOutcome::HttpStatus(400) if fallback_without_reasoning.is_some() => {
+                log::info!("OpenRouter answered 400 with reasoning; retrying without reasoning");
+                current_payload = fallback_without_reasoning.take().unwrap();
+            }
+            SendOutcome::HttpStatus(status @ (429 | 502 | 503)) if !retried_transient => {
+                log::warn!("OpenRouter answered {status}; retrying once after backoff");
+                retried_transient = true;
+                if !backoff.is_zero() {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        std::thread::sleep(backoff);
+                    })
+                    .await;
+                }
+            }
+            SendOutcome::HttpStatus(status) => {
+                log::warn!("OpenRouter answered {status}");
+                return Err(failure(status));
+            }
+        }
+    };
     let mut stream = Stream::default();
     let mut shown = String::new();
+    let mut last_phase = StreamPhase::Idle;
     let mut done = false;
-    while let Some(part) = response.chunk().await.map_err(|e| {
-        log::warn!("OpenRouter stream broke: {e}");
-        "Connection interrupted. Please retry."
-    })? {
+    while let Some(part) = body.next_chunk().await? {
         if stream.feed(&part).map_err(stream_failure)? {
             done = true;
             break;
         }
-        if reveal(&stream.text, &mut shown) {
-            update(&shown);
+        let text_changed = reveal(&stream.text, &mut shown);
+        let phase = stream.phase();
+        if text_changed || phase != last_phase {
+            last_phase = phase;
+            update(&shown, phase);
         }
     }
     complete(stream, done)
@@ -325,5 +425,161 @@ mod tests {
             MAX_CREDITS_BODY
         ));
         assert_eq!(buf.len(), 1024);
+    }
+
+    fn sse_body(events: &[&str]) -> Body {
+        let chunks = events.iter().map(|s| Ok(s.as_bytes().to_vec())).collect();
+        Body::Fake(chunks)
+    }
+
+    #[test]
+    fn http_400_with_reasoning_retries_once_without_reasoning() {
+        use std::sync::{Arc, Mutex};
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent_ref = sent.clone();
+        let mut responses = std::collections::VecDeque::from([
+            Ok(SendOutcome::HttpStatus(400)),
+            Ok(SendOutcome::Ok(sse_body(&[
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Polished.\"}}]}\n\n",
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+            ]))),
+        ]);
+        let primary = json!({"model":"a/b","reasoning":{"effort":"none"}});
+        let fallback = json!({"model":"a/b"});
+        let outcome = tauri::async_runtime::block_on(enhance_with(
+            move |body| {
+                sent_ref.lock().unwrap().push(body);
+                let next = responses.pop_front().unwrap();
+                async move { next }
+            },
+            primary.clone(),
+            Some(fallback.clone()),
+            Duration::ZERO,
+            Box::new(|_, _| {}),
+        ));
+        assert_eq!(outcome, Ok(("Polished.".into(), vec![])));
+        assert_eq!(*sent.lock().unwrap(), vec![primary, fallback]);
+
+        // Without a reasoning fallback, HTTP 400 fails immediately without retrying.
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_ref = calls.clone();
+        let outcome = tauri::async_runtime::block_on(enhance_with(
+            move |_| {
+                *calls_ref.lock().unwrap() += 1;
+                async { Ok(SendOutcome::HttpStatus(400)) }
+            },
+            json!({"model":"a/b"}),
+            None,
+            Duration::ZERO,
+            Box::new(|_, _| {}),
+        ));
+        assert_eq!(outcome, Err(failure(400)));
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn transient_status_retries_once_before_tokens_and_never_mid_stream() {
+        use std::sync::{Arc, Mutex};
+        for status in [429u16, 502, 503] {
+            let calls = Arc::new(Mutex::new(0usize));
+            let calls_ref = calls.clone();
+            let mut responses = std::collections::VecDeque::from([
+                Ok(SendOutcome::HttpStatus(status)),
+                Ok(SendOutcome::Ok(sse_body(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered.\"}}]}\n\n",
+                    "data: [DONE]\n",
+                ]))),
+            ]);
+            let outcome = tauri::async_runtime::block_on(enhance_with(
+                move |_| {
+                    *calls_ref.lock().unwrap() += 1;
+                    let next = responses.pop_front().unwrap();
+                    async move { next }
+                },
+                json!({"model":"a/b"}),
+                None,
+                Duration::ZERO,
+                Box::new(|_, _| {}),
+            ));
+            assert_eq!(outcome, Ok(("Recovered.".into(), vec![])));
+            assert_eq!(*calls.lock().unwrap(), 2);
+        }
+
+        // Two consecutive 503s fail after a single retry (2 total attempts).
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_ref = calls.clone();
+        let outcome = tauri::async_runtime::block_on(enhance_with(
+            move |_| {
+                *calls_ref.lock().unwrap() += 1;
+                async { Ok(SendOutcome::HttpStatus(503)) }
+            },
+            json!({"model":"a/b"}),
+            None,
+            Duration::ZERO,
+            Box::new(|_, _| {}),
+        ));
+        assert_eq!(outcome, Err(failure(503)));
+        assert_eq!(*calls.lock().unwrap(), 2);
+
+        // Mid-stream interruption never retries.
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_ref = calls.clone();
+        let mut responses = std::collections::VecDeque::from([Ok(SendOutcome::Ok(Body::Fake(
+            std::collections::VecDeque::from([
+                Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Half\"}}]}\n\n".to_vec()),
+                Err("Connection interrupted. Please retry."),
+            ]),
+        )))]);
+        let outcome = tauri::async_runtime::block_on(enhance_with(
+            move |_| {
+                *calls_ref.lock().unwrap() += 1;
+                let next = responses.pop_front().unwrap();
+                async move { next }
+            },
+            json!({"model":"a/b"}),
+            None,
+            Duration::ZERO,
+            Box::new(|_, _| {}),
+        ));
+        assert_eq!(outcome, Err("Connection interrupted. Please retry."));
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn stream_phase_transitions_are_reported_via_update() {
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::<(String, StreamPhase)>::new()));
+        let events_ref = events.clone();
+        let mut responses = std::collections::VecDeque::from([Ok(SendOutcome::Ok(sse_body(&[
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"planning...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\\n<<<GAPS>>>\\nTone | formal | casual\"}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+        ])))]);
+        let outcome = tauri::async_runtime::block_on(enhance_with(
+            move |_| {
+                let next = responses.pop_front().unwrap();
+                async move { next }
+            },
+            json!({"model":"a/b"}),
+            None,
+            Duration::ZERO,
+            Box::new(move |text, phase| {
+                events_ref.lock().unwrap().push((text.to_owned(), phase));
+            }),
+        ));
+        let (text, gaps) = outcome.unwrap();
+        assert_eq!(text, "Hello world.");
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ("".into(), StreamPhase::Thinking),
+                ("Hello".into(), StreamPhase::Writing),
+                ("Hello world.".into(), StreamPhase::Writing),
+                ("Hello world.".into(), StreamPhase::Gaps),
+            ]
+        );
     }
 }

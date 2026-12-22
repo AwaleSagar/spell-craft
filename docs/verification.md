@@ -31,6 +31,8 @@ For each app, use a disposable draft and select only “fix the login bug” bet
 
 ## Checks requiring a configured Mac
 
+- In Antigravity's Agent input, enter `LEFT fix login bug RIGHT` without submitting it. Copy a disposable marker to the clipboard. Select only `fix login bug`, invoke Spellcraft, wait for the rewrite and press Replace once. Verify both markers survive, the rewrite appears exactly once, one Undo restores the original and pasting in a scratch document still gives the clipboard marker. Repeat after moving the selection while waiting. The original field must remain untouched. Use the [capture log](../README.md#troubleshooting) to distinguish a confirmed Paste from a direct edit.
+- To exercise the fallback without Antigravity or API calls, run the macOS CI step for [tests/macos/replace.m](../tests/macos/replace.m). It simulates the editor's Accessibility responses and uses a private pasteboard.
 - In a disposable editor, use the shortcut and a short sample. Check progress, final output, and Retry. Confirm that the original draft stays unchanged until Replace. Pasting a result into a terminal manually may execute a newline, so never paste during terminal tests.
 - Select text including emoji and multiple lines. Change the selection or switch apps while waiting. Verify that only Copy remains and an unrelated clipboard update survives.
 - Try an empty selection, a password field, multiple selections, and denied Accessibility access. No unrelated text should enter the prompt or leave the device.

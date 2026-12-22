@@ -4,6 +4,8 @@ import type { Gap } from "./Gap";
 import type { Mode } from "./Mode";
 import type { Phase } from "./Phase";
 import type { Profile } from "./Profile";
+import type { StreamPhase } from "./StreamPhase";
+import type { Violation } from "./Violation";
 
 /**
  * What the popup shows. Published on every change, with a rising `revision`
@@ -25,4 +27,4 @@ clarifications: Array<Clarification>,
 /**
  * Display name of the captured app; empty for manual input.
  */
-app: string, };
+app: string, warnings: Array<Violation>, masked_secrets: number, stream_phase: StreamPhase, };

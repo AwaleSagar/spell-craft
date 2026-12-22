@@ -1,4 +1,6 @@
 //! Code the app and the eval harness must share exactly: the rewrite
-//! instructions and the rules for reading an OpenRouter response stream.
+//! instructions, verification, secret redaction, and OpenRouter stream rules.
 pub mod prompt;
+pub mod redact;
 pub mod sse;
+pub mod verify;

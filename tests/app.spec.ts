@@ -67,7 +67,15 @@ test.beforeEach(async ({ page }) => {
           return { ...state };
         }
         if (cmd === "status")
-          return { id: 1, revision: 0, phase: "input", manual: true };
+          return {
+            id: 1,
+            revision: 0,
+            phase: "input",
+            manual: true,
+            warnings: [],
+            masked_secrets: 0,
+            stream_phase: "idle",
+          };
         if (cmd === "act") w.commands.push(args);
       },
     };
@@ -331,6 +339,9 @@ const ready = {
   app: "Cursor",
   gaps: [],
   clarifications: [],
+  warnings: [],
+  masked_secrets: 0,
+  stream_phase: "idle",
 };
 
 test("mode control and destination menu send act requests", async ({
@@ -478,23 +489,22 @@ test("a crowded popup keeps the rewrite, questions and answers apart", async ({
   await expect(last).toBeInViewport();
 });
 
-test("gap chips and Other… send clarifications", async ({ page }, info) => {
+test("single gap chip and Other… send clarifications immediately", async ({
+  page,
+}, info) => {
   await page.setViewportSize({ width: 438, height: 380 });
   await page.goto("/?popup");
   await expect(page.locator("textarea")).toBeVisible();
   await emit(page, {
     ...ready,
-    gaps: [
-      { label: "Audience", options: ["developers", "customers"] },
-      { label: "Output", options: ["bullet list", "email draft"] },
-    ],
+    gaps: [{ label: "Audience", options: ["developers", "customers"] }],
     clarifications: [{ label: "Channel", answer: "email" }],
   });
   const audience = page.getByRole("group", { name: "Audience" });
   await expect(audience).toBeVisible();
   await expect(
     page.getByRole("list", { name: "Applied answers" }).getByRole("listitem"),
-  ).toHaveText(["Channel: email"]);
+  ).toContainText(["Channel: email"]);
   await page.screenshot({ path: info.outputPath("popup-gaps.png") });
 
   await audience.getByRole("button", { name: "customers" }).click();
@@ -529,6 +539,62 @@ test("gap chips and Other… send clarifications", async ({ page }, info) => {
   await expect(audience).toHaveCount(0);
 });
 
+test("multi-gap staging batches clarifications and applied pills are removable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    ...ready,
+    gaps: [
+      { label: "Audience", options: ["developers", "customers"] },
+      { label: "Output", options: ["bullet list", "email draft"] },
+    ],
+    clarifications: [{ label: "Channel", answer: "email" }],
+  });
+
+  const audience = page.getByRole("group", { name: "Audience" });
+  const output = page.getByRole("group", { name: "Output" });
+  const devs = audience.getByRole("button", { name: "developers" });
+  const custs = audience.getByRole("button", { name: "customers" });
+  const bullets = output.getByRole("button", { name: "bullet list" });
+
+  // Clicking a chip in multi-gap mode stages it without sending an action.
+  await devs.click();
+  await expect(devs).toHaveAttribute("data-staged", "true");
+  expect(await acts(page)).toEqual([]);
+  await expect(page.getByRole("button", { name: "Apply 1" })).toBeVisible();
+
+  // Clicking a sibling swaps the staged choice; clicking again unstages it.
+  await custs.click();
+  await expect(devs).not.toHaveAttribute("data-staged", "true");
+  await expect(custs).toHaveAttribute("data-staged", "true");
+  await custs.click();
+  await expect(custs).not.toHaveAttribute("data-staged", "true");
+  await expect(page.getByRole("button", { name: /^Apply/ })).toHaveCount(0);
+
+  // Stage two answers and submit via Apply 2.
+  await custs.click();
+  await bullets.click();
+  await expect(page.getByRole("button", { name: "Apply 2" })).toBeVisible();
+  await page.getByRole("button", { name: "Apply 2" }).click();
+  const batchAct = (await acts(page)).at(-1);
+  expect(batchAct.action).toBe("clarify_batch");
+  expect(JSON.parse(batchAct.value)).toEqual([
+    { label: "Audience", answer: "customers" },
+    { label: "Output", answer: "bullet list" },
+  ]);
+
+  // Removing an applied pill dispatches unclarify with the label.
+  await page.getByRole("button", { name: "Remove Channel" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "unclarify",
+    value: "Channel",
+  });
+});
+
 test("show changes renders a word diff and remembers the choice", async ({
   page,
 }, info) => {
@@ -544,12 +610,11 @@ test("show changes renders a word diff and remembers the choice", async ({
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator(".output del")).toHaveText(["fix"]);
   await expect(page.locator(".output ins")).toHaveText([
-    "Fix the",
-    "and verify it.",
+    "Fix",
+    "the ",
+    " and verify it.",
   ]);
-  await expect(page.locator(".output")).toHaveText(
-    "fix Fix the login bug and verify it.",
-  );
+  await expect(page.locator(".output .hunk")).toHaveCount(3);
   expect(
     await page.evaluate(() => localStorage.getItem("spellcraft.diff")),
   ).toBe("true");
@@ -560,7 +625,7 @@ test("show changes renders a word diff and remembers the choice", async ({
   await expect(page.locator("textarea")).toBeVisible();
   await emit(page, ready);
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator(".output ins")).toHaveCount(2);
+  await expect(page.locator(".output ins")).toHaveCount(3);
 
   // Very long texts are shown plain.
   const long = Array.from({ length: 1600 }, (_, i) => "word" + i).join(" ");
@@ -581,28 +646,184 @@ test("show changes renders a word diff and remembers the choice", async ({
   ).toBe("false");
 });
 
-test("input lint suggests Spec mode for short or vague drafts", async ({
+test("interactive hunk diff review composes partial reverts and resets", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 438, height: 380 });
   await page.goto("/?popup");
-  const tip = page.getByText("Short or vague prompts work better");
   await expect(page.locator("textarea")).toBeVisible();
-  await expect(tip).toHaveCount(0);
-  await page.locator("textarea").fill("fix it");
-  await expect(tip).toBeVisible();
-  await page
-    .locator("textarea")
-    .fill(
-      "Write a welcome email for new customers that explains billing and links to the help center.",
-    );
-  await expect(tip).toHaveCount(0);
-  await page.waitForTimeout(600);
-  await expect(tip).toHaveCount(0);
-  await page.locator("textarea").fill("Please do this for the whole team");
-  await expect(tip).toBeVisible();
-  // Nothing is sent while linting.
-  expect(await acts(page)).toEqual([]);
+  await emit(page, ready);
+
+  await page.getByRole("button", { name: "Show changes" }).click();
+  const hunks = page.locator(".output .hunk");
+  await expect(hunks).toHaveCount(3);
+
+  // Revert the third hunk (" and verify it."): composed text drops that suffix.
+  await hunks.nth(2).click();
+  await expect(hunks.nth(2)).toHaveAttribute("data-reverted", "true");
+  await expect(hunks.nth(2)).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByText("1 reverted")).toBeVisible();
+
+  await page.getByRole("button", { name: "Copy" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "copy",
+    value: "Fix the login bug",
+  });
+
+  await page.getByRole("button", { name: "Replace" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "replace",
+    value: "Fix the login bug",
+  });
+
+  // Reset clears reverted hunks so copy/replace send empty string.
+  await page.getByRole("button", { name: "Reset" }).click();
+  await expect(page.getByText("1 reverted")).toHaveCount(0);
+  await expect(hunks.nth(2)).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Replace" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "replace",
+    value: "",
+  });
+});
+
+test("losing selection preserves reviewed edits and many warnings leave actions reachable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, ready);
+  await page.getByRole("button", { name: "Show changes" }).click();
+  await page.locator(".output .hunk").nth(2).click();
+  await emit(page, {
+    ...ready,
+    revision: 2,
+    lost: true,
+    replace: false,
+    warnings: Array.from({ length: 35 }, (_, i) => ({
+      kind: "dropped_anchor" as const,
+      anchor: String(i),
+    })),
+  });
+  await expect(page.locator(".lost")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy" })).toBeInViewport();
+  await page.getByRole("button", { name: "Copy" }).click();
+  expect((await acts(page)).at(-1)?.value).toBe("Fix the login bug");
+});
+
+test("warning pills dispatch repair and masked secret pill renders", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    ...ready,
+    warnings: [
+      { kind: "dropped_anchor", anchor: "auth.ts" },
+      { kind: "not_shorter" },
+    ],
+    masked_secrets: 2,
+  });
+
+  await expect(page.getByText('Missing "auth.ts"')).toBeVisible();
+  await expect(page.getByText("Not shorter")).toBeVisible();
+  await expect(
+    page.getByText("2 secrets masked · Copy restores placeholders"),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Fix" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "repair",
+    value: "",
+  });
+});
+
+test("input lint is mode-aware, flags secrets, and offers Use Spec without stealing focus", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  const textarea = page.locator("textarea");
+  await expect(textarea).toBeVisible();
+  const modeHint = page.getByText(
+    "Vague prompt — try Spec mode to draw out details.",
+  );
+  await expect(modeHint).toHaveCount(0);
+
+  await textarea.fill("fix it");
+  await expect(modeHint).toBeVisible();
+  const useSpec = page.getByRole("button", { name: "Use Spec" });
+  await expect(useSpec).toBeVisible();
+
+  // Clicking Use Spec sends mode="spec" without stealing textarea focus.
+  await textarea.focus();
+  await useSpec.click();
+  expect(await acts(page)).toEqual([{ id: 1, action: "mode", value: "spec" }]);
+  await expect(textarea).toBeFocused();
+
+  // Once in Spec mode, the vague-prompt hint disappears.
+  await emit(page, {
+    id: 1,
+    revision: 1,
+    phase: "input",
+    manual: true,
+    profile: "general",
+    mode: "spec",
+    warnings: [],
+    masked_secrets: 0,
+    stream_phase: "idle",
+  });
+  await expect(modeHint).toHaveCount(0);
+
+  // Secret detection shows warning immediately regardless of mode.
+  await textarea.fill("Use sk-1234567890abcdef1234567890 to call the API");
+  await expect(
+    page.getByText(
+      "Secret detected — will be masked automatically before sending.",
+    ),
+  ).toBeVisible();
+  await expect(page.locator(".lint-bar.secret")).toBeVisible();
+});
+
+test("streaming phase shows Thinking… and Finding questions… before tokens arrive", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+
+  await emit(page, {
+    ...ready,
+    phase: "streaming",
+    text: "",
+    stream_phase: "thinking",
+  });
+  await expect(page.getByText("Thinking…")).toBeVisible();
+
+  await emit(page, {
+    ...ready,
+    revision: 2,
+    phase: "streaming",
+    text: "",
+    stream_phase: "gaps",
+  });
+  await expect(page.getByText("Finding questions…")).toBeVisible();
+
+  await emit(page, {
+    ...ready,
+    revision: 3,
+    phase: "streaming",
+    text: "Fixed prompt",
+    stream_phase: "writing",
+  });
+  await expect(page.getByText("Fixed prompt")).toBeVisible();
+  await expect(page.getByText("Thinking…")).toHaveCount(0);
 });
 
 test("spellbook, clarifying questions and app destinations", async ({

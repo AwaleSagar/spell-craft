@@ -38,6 +38,9 @@ OPENROUTER_API_KEY=sk-or-... npm run eval -- --baseline evals/baseline.json
 | `--concurrency N` | `4` | Cases in flight at once (1–32) |
 | `--out PATH` | `evals/results/<UTC timestamp>.json` | Full results (dry run: `dry-run-<timestamp>.json` with every payload) |
 | `--baseline PATH` | none | Earlier results file to compare with |
+| `--trials N` | 1 | Repeat each rewrite and judgment 1–20 times to measure variation |
+| `--simulate-gaps` | off | For cases expecting questions, try the first suggested answer and check the next rewrite |
+| `--downstream ID` | none | Compare a model’s responses to the original and rewritten prompts. Each eligible case adds two model calls and two judgments in opposite orders |
 | `--dry-run` | off | No network. Works without a key |
 
 `evals/results/` is git-ignored. Commit a baseline you want to keep, for example

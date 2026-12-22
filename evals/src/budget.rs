@@ -57,6 +57,45 @@ pub fn estimate_case(
     }
 }
 
+/// Estimated cost of one case scaled for multi-trial runs, optional Turn-2 gap simulation,
+/// and optional position-debiased downstream evaluation (2 downstream + 2 pairwise judge calls).
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_case_scaled(
+    rewrite: Option<Pricing>,
+    judge: Option<Pricing>,
+    downstream: Option<Pricing>,
+    rewrite_chars: usize,
+    judge_chars: usize,
+    trials: usize,
+    simulate_gaps: bool,
+    run_downstream: bool,
+) -> f64 {
+    let mut total =
+        estimate_case(rewrite, judge, rewrite_chars, judge_chars) * trials.max(1) as f64;
+    if simulate_gaps {
+        total += match rewrite {
+            Some(r) => tokens(rewrite_chars) * r.prompt + REWRITE_OUTPUT_TOKENS * r.completion,
+            None => FALLBACK_CASE_ESTIMATE,
+        };
+    }
+    if run_downstream {
+        total += match downstream {
+            Some(d) => {
+                2.0 * (tokens(REWRITE_CHARS) * d.prompt + REWRITE_OUTPUT_TOKENS * d.completion)
+            }
+            None => 2.0 * FALLBACK_CASE_ESTIMATE,
+        };
+        total += match judge {
+            Some(j) => {
+                2.0 * (tokens(judge_chars + 2 * REWRITE_CHARS) * j.prompt
+                    + JUDGE_OUTPUT_TOKENS * j.completion)
+            }
+            None => 2.0 * FALLBACK_CASE_ESTIMATE,
+        };
+    }
+    total
+}
+
 #[derive(Debug, Clone)]
 pub struct Budget {
     pub limit: f64,
@@ -180,5 +219,10 @@ mod tests {
         let e = estimate_case(p, p, 3000, 3000);
         assert!((e - (1000.0e-6 + 1200.0 * 2e-6 + 2000.0e-6 + 400.0 * 2e-6)).abs() < 1e-12);
         assert_eq!(estimate_case(None, p, 1, 1), FALLBACK_CASE_ESTIMATE);
+        assert!((estimate_case_scaled(p, p, None, 3000, 3000, 1, false, false) - e).abs() < 1e-12);
+        assert!(
+            (estimate_case_scaled(p, p, None, 3000, 3000, 3, false, false) - 3.0 * e).abs() < 1e-12
+        );
+        assert!(estimate_case_scaled(p, p, p, 3000, 3000, 1, true, true) > e);
     }
 }

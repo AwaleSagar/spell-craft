@@ -96,11 +96,13 @@ static BOOL enableAccessibility(pid_t pid) {
         enabledApps = [NSMutableSet new];
     if ([enabledApps containsObject:@(pid)])
         return NO;
-    [enabledApps addObject:@(pid)];
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 0.25);
     AXError err = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
     CFRelease(app);
+    // Permission can be granted while the editor is running. Retry failed requests.
+    if (err == kAXErrorSuccess)
+        [enabledApps addObject:@(pid)];
     return err == kAXErrorSuccess;
 }
 
@@ -436,11 +438,16 @@ static NSString *squash(NSString *s) {
 }
 // Polls the text box until it shows the rewrite. On failure, says what it saw instead; only a
 // category, never the text itself.
-static BOOL confirmed(AXUIElementRef field, NSString *expected, NSString *valueBefore,
-                      BOOL unchangedIsRight, const char **seen) {
+static BOOL confirmed(AXUIElementRef field, NSString *expected, NSString *rawBefore,
+                      BOOL unchangedIsRight, const char **seen, BOOL *alwaysUnchanged) {
+    NSString *valueBefore = squash(rawBefore);
     for (int i = 0; i < 15; i++) {
         usleep(40000);
-        NSString *now = squash(attr(field, @"AXValue"));
+        id raw = attr(field, @"AXValue");
+        // Never retry an ambiguous edit, even if the value later reverts.
+        if (![rawBefore isEqual:raw])
+            *alwaysUnchanged = NO;
+        NSString *now = squash(raw);
         if (!now) {
             *seen = "the text became unreadable";
             continue;
@@ -453,6 +460,114 @@ static BOOL confirmed(AXUIElementRef field, NSString *expected, NSString *valueB
     }
     return NO;
 }
+
+// Use Antigravity's own Paste menu item. Never send a global keystroke that
+// could land in another app if the user switches focus.
+static id pasteCommand(pid_t pid) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, 0.3);
+    id bar = attr(app, @"AXMenuBar");
+    CFRelease(app);
+    for (id heading in attr((__bridge AXUIElementRef)bar, @"AXChildren")) {
+        for (id menu in attr((__bridge AXUIElementRef)heading, @"AXChildren")) {
+            for (id item in attr((__bridge AXUIElementRef)menu, @"AXChildren")) {
+                AXUIElementRef action = (__bridge AXUIElementRef)item;
+                // AX represents Command alone as zero additional modifiers.
+                if ([[attr(action, @"AXMenuItemCmdChar") lowercaseString] isEqual:@"v"] &&
+                    [attr(action, @"AXMenuItemCmdModifiers") isEqual:@0] &&
+                    boolAttr(action, @"AXEnabled"))
+                    return item;
+            }
+        }
+    }
+    return nil;
+}
+
+// Pasteboard items are tied to their original owner. Materialize every
+// representation before changing ownership or leave the clipboard alone.
+static NSArray *snapshot(NSPasteboard *pb) {
+    if (@available(macOS 15.4, *)) {
+        if (pb.accessBehavior == NSPasteboardAccessBehaviorAlwaysDeny)
+            return nil;
+    }
+    NSArray *items = pb.pasteboardItems;
+    if (!items || (!items.count && pb.types.count))
+        return nil;
+    NSMutableArray *copies = [NSMutableArray array];
+    NSUInteger remaining = 16 * 1024 * 1024;
+    for (NSPasteboardItem *item in items) {
+        if (!item.types.count || [item.types containsObject:@"org.nspasteboard.ConcealedType"] ||
+            [item.types containsObject:@"org.nspasteboard.TransientType"])
+            return nil;
+        NSPasteboardItem *copy = [NSPasteboardItem new];
+        for (NSString *type in item.types) {
+            NSData *data = [item dataForType:type];
+            if (!data || data.length > remaining || ![copy setData:data forType:type])
+                return nil;
+            remaining -= data.length;
+        }
+        [copies addObject:copy];
+    }
+    return copies;
+}
+
+static BOOL withPasteText(NSPasteboard *pb, NSString *text, BOOL (^paste)(NSInteger)) {
+    NSInteger start = pb.changeCount;
+    NSArray *saved = snapshot(pb);
+    NSPasteboardItem *temporary = [NSPasteboardItem new];
+    if (!saved) {
+        os_log(logger(), "paste skipped: cannot safely preserve clipboard");
+        return NO;
+    }
+    if (![temporary setString:text forType:NSPasteboardTypeString] ||
+        ![temporary setData:NSData.data forType:@"org.nspasteboard.TransientType"] ||
+        pb.changeCount != start)
+        return NO;
+    NSInteger ours = [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+    @try {
+        return [pb writeObjects:@[temporary]] && pb.changeCount == ours && paste(ours);
+    } @finally {
+        // Do not overwrite a new copy made while the editor processed Paste.
+        if (pb.changeCount == ours) {
+            [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+            if (saved.count && ![pb writeObjects:saved])
+                os_log_error(logger(), "could not restore clipboard after Paste");
+        }
+    }
+}
+
+static BOOL pasteSelection(id target, Selection want, NSString *rawBefore, NSString *result,
+                           NSString *full) {
+    id command = pasteCommand(want.pid);
+    if (!command) {
+        os_log(logger(), "paste unavailable: no enabled Paste command");
+        return NO;
+    }
+    AXUIElementRef field = (__bridge AXUIElementRef)target;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    return withPasteText(pb, result, ^BOOL(NSInteger change) {
+        // Clipboard access can prompt or take time. Recheck the live field,
+        // window, range and contents immediately before the only Paste.
+        if (![target isEqual:originalField] || !sc_valid(true) ||
+            ![rawBefore isEqual:attr(field, @"AXValue")] || !focusReturned(want.pid, target, 1) ||
+            pb.changeCount != change) {
+            os_log(logger(), "paste skipped: target or clipboard changed");
+            return NO;
+        }
+        if (AXUIElementPerformAction((__bridge AXUIElementRef)command, kAXPressAction)) {
+            os_log(logger(), "paste failed: menu action unavailable");
+            return NO;
+        }
+        NSString *expected = squash(full);
+        for (int i = 0; i < 15; i++) {
+            usleep(40000);
+            if ([expected isEqual:squash(attr(field, @"AXValue"))])
+                return YES;
+        }
+        return NO;
+    });
+}
+
 static int replaceFailed(const char *why) {
     os_log(logger(), "replace failed: %{public}s", why);
     backToPopup();
@@ -514,7 +629,8 @@ int sc_replace(const char *s) {
         return SC_UNCONFIRMED;
     }
     const char *seen = "the app refused the edit";
-    if (!err && confirmed(field, expected, valueBefore, unchangedIsRight, &seen)) {
+    BOOL alwaysUnchanged = YES;
+    if (!err && confirmed(field, expected, rawBefore, unchangedIsRight, &seen, &alwaysUnchanged)) {
         os_log(logger(), "replaced and confirmed (%lu UTF-16 units)", (unsigned long)result.length);
         return SC_REPLACED;
     }
@@ -527,7 +643,9 @@ int sc_replace(const char *s) {
     NSRange at = whole ? NSMakeRange(0, before.length)
                        : NSMakeRange((NSUInteger)want.range.location, (NSUInteger)want.range.length);
     Boolean canSet = false;
-    if (![raw isKindOfClass:NSString.class] || ![raw isEqual:rawBefore] || NSMaxRange(at) > raw.length ||
+    if (!alwaysUnchanged || (!whole && !sc_valid(true)) || !focusReturned(want.pid, target, 1) ||
+        ![raw isKindOfClass:NSString.class] || ![raw isEqual:rawBefore] ||
+        NSMaxRange(at) > raw.length ||
         ![[raw substringWithRange:at] isEqual:before])
         return replaceFailed("the text box changed during the edit");
     if (AXUIElementIsAttributeSettable(field, kAXValueAttribute, &canSet) || !canSet)
@@ -535,7 +653,7 @@ int sc_replace(const char *s) {
     NSString *full = [raw stringByReplacingCharactersInRange:at withString:result];
     if (AXUIElementSetAttributeValue(field, kAXValueAttribute, (__bridge CFTypeRef)full))
         return replaceFailed("the app refused the whole-text edit");
-    if (confirmed(field, expected, valueBefore, unchangedIsRight, &seen)) {
+    if (confirmed(field, expected, rawBefore, unchangedIsRight, &seen, &alwaysUnchanged)) {
         // Leave the caret after the rewrite, as typing it would.
         CFRange caret = CFRangeMake((CFIndex)(at.location + result.length), 0);
         AXValueRef box = AXValueCreate(kAXValueCFRangeType, &caret);
@@ -543,6 +661,11 @@ int sc_replace(const char *s) {
         CFRelease(box);
         os_log(logger(), "replaced and confirmed with whole-text edit (%lu UTF-16 units)",
                (unsigned long)result.length);
+        return SC_REPLACED;
+    }
+    if (alwaysUnchanged && !whole && [contextBundle isEqual:@"com.google.antigravity"] &&
+        pasteSelection(target, want, rawBefore, result, full)) {
+        os_log(logger(), "replaced and confirmed with Antigravity Paste");
         return SC_REPLACED;
     }
     os_log(logger(), "replace not confirmed: %{public}s", seen);

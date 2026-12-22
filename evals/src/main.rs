@@ -28,6 +28,9 @@ const USAGE: &str = "Usage: npm run eval -- [options]
   --only ID,ID        run only these case ids
   --budget USD        stop before spending more than this (default 0.50)
   --concurrency N     parallel cases (default 4)
+  --trials N          trials per case for variance/flakiness (default 1)
+  --simulate-gaps     run Turn-2 clarification loopback on cases expecting gaps
+  --downstream ID     downstream model for position-debiased win-rate
   --out PATH          results JSON (default evals/results/<timestamp>.json)
   --baseline PATH     compare with an earlier results JSON
   --dry-run           no network: print payloads and prompt sizes
@@ -41,6 +44,9 @@ struct Args {
     only: Vec<String>,
     budget: f64,
     concurrency: usize,
+    trials: usize,
+    simulate_gaps: bool,
+    downstream: Option<String>,
     out: Option<PathBuf>,
     baseline: Option<PathBuf>,
     dry_run: bool,
@@ -58,6 +64,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
         only: vec![],
         budget: 0.50,
         concurrency: 4,
+        trials: 1,
+        simulate_gaps: false,
+        downstream: None,
         out: None,
         baseline: None,
         dry_run: false,
@@ -104,6 +113,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
                     return Err("--concurrency must be 1-32".into());
                 }
             }
+            "--trials" => {
+                a.trials = value("--trials")?
+                    .parse()
+                    .map_err(|_| "--trials must be a whole number")?;
+                if !(1..=20).contains(&a.trials) {
+                    return Err("--trials must be 1-20".into());
+                }
+            }
+            "--simulate-gaps" => a.simulate_gaps = true,
+            "--downstream" => a.downstream = Some(value("--downstream")?),
             "--out" => a.out = Some(value("--out")?.into()),
             "--baseline" => a.baseline = Some(value("--baseline")?.into()),
             "--dry-run" => a.dry_run = true,
@@ -207,10 +226,26 @@ fn dry_run(args: &Args, cases: &[cases::Case], file_stamp: &str) -> Result<(), S
         budget::tokens(total),
         budget::tokens(total_judge)
     );
+    let trials = cases.len() * args.trials;
+    let followups = cases
+        .iter()
+        .filter(|c| args.simulate_gaps && c.expect.gaps == Some(true))
+        .count();
+    let pairs = cases
+        .iter()
+        .filter(|c| {
+            args.downstream.is_some()
+                && matches!(
+                    c.profile,
+                    prompt::Profile::General | prompt::Profile::Chat | prompt::Profile::Coding
+                )
+        })
+        .count();
     println!(
-        "A real run makes {} rewrite calls and {} judge calls.",
-        cases.len(),
-        cases.len()
+        "A real run makes up to {} rewrite calls, {} judge calls and {} downstream calls.",
+        trials + followups,
+        trials + 2 * pairs,
+        2 * pairs
     );
     if print_payloads {
         for row in &rows {
@@ -277,27 +312,49 @@ fn real_run(
     let models = net::fetch_models();
     let price = |id: &str| models.as_ref().and_then(|m| budget::find_pricing(m, id));
     let (rp, jp) = (price(&args.model), price(&args.judge));
+    let dp = args.downstream.as_deref().and_then(price);
     if models.is_some() && rp.is_none() {
         eprintln!("warning: {} is not in OpenRouter's model list", args.model);
     }
     if models.is_some() && jp.is_none() {
         eprintln!("warning: {} is not in OpenRouter's model list", args.judge);
     }
+    if let Some(ds) = args.downstream.as_deref() {
+        if models.is_some() && dp.is_none() {
+            eprintln!("warning: {ds} is not in OpenRouter's model list");
+        }
+    }
     let estimates: Vec<f64> = cases
         .iter()
         .map(|c| {
             let s = sizes(c);
-            budget::estimate_case(rp, jp, s.system + s.user, s.judge)
+            let sim_gaps = args.simulate_gaps && c.expect.gaps == Some(true);
+            let run_ds = args.downstream.is_some()
+                && matches!(
+                    c.profile,
+                    prompt::Profile::General | prompt::Profile::Chat | prompt::Profile::Coding
+                );
+            budget::estimate_case_scaled(
+                rp,
+                jp,
+                dp,
+                s.system + s.user,
+                s.judge,
+                args.trials,
+                sim_gaps,
+                run_ds,
+            )
         })
         .collect();
     eprintln!(
-        "Running {} cases with {} (judge {}), budget ${:.2}, estimated worst case ${:.4}{}",
+        "Running {} cases (trials={}) with {} (judge {}), budget ${:.2}, estimated worst case ${:.4}{}",
         cases.len(),
+        args.trials,
         args.model,
         args.judge,
         args.budget,
         estimates.iter().sum::<f64>(),
-        if rp.is_some() && jp.is_some() {
+        if rp.is_some() && jp.is_some() && (args.downstream.is_none() || dp.is_some()) {
             ""
         } else {
             " (prices unknown: fallback estimate)"
@@ -307,6 +364,9 @@ fn real_run(
     let cfg = run::Config {
         model: args.model.clone(),
         judge: args.judge.clone(),
+        trials: args.trials,
+        simulate_gaps: args.simulate_gaps,
+        downstream: args.downstream.clone(),
     };
     let budget = Mutex::new(Budget::new(args.budget));
     let total = cases.len();
@@ -340,6 +400,8 @@ fn real_run(
         created,
         rewrite_model: args.model.clone(),
         judge_model: args.judge.clone(),
+        downstream_model: args.downstream.clone(),
+        trials: args.trials,
         cases_file: args.cases.display().to_string(),
         budget: args.budget,
         prompt_fingerprint: fingerprint(&cases),
@@ -406,15 +468,26 @@ mod tests {
                 a.judge.as_str(),
                 a.budget,
                 a.concurrency,
+                a.trials,
+                a.simulate_gaps,
+                a.downstream.as_deref(),
                 a.dry_run
             ),
-            (DEFAULT_MODEL, DEFAULT_JUDGE, 0.5, 4, false)
+            (DEFAULT_MODEL, DEFAULT_JUDGE, 0.5, 4, 1, false, None, false)
         );
         assert!(a.cases.ends_with("evals/cases.jsonl"));
-        let a = args("--model x/y --judge=j/k --only a,b --budget $1.25 --concurrency 2 --out o.json --baseline b.json --dry-run").unwrap().unwrap();
+        let a = args("--model x/y --judge=j/k --only a,b --budget $1.25 --concurrency 2 --trials 3 --simulate-gaps --downstream d/m --out o.json --baseline b.json --dry-run").unwrap().unwrap();
         assert_eq!(
-            (a.model.as_str(), a.judge.as_str(), a.budget, a.concurrency),
-            ("x/y", "j/k", 1.25, 2)
+            (
+                a.model.as_str(),
+                a.judge.as_str(),
+                a.budget,
+                a.concurrency,
+                a.trials,
+                a.simulate_gaps,
+                a.downstream.as_deref()
+            ),
+            ("x/y", "j/k", 1.25, 2, 3, true, Some("d/m"))
         );
         assert_eq!(a.only, ["a", "b"]);
         assert_eq!(
@@ -426,6 +499,9 @@ mod tests {
             "--budget -1",
             "--budget x",
             "--concurrency 0",
+            "--trials 0",
+            "--trials x",
+            "--downstream",
             "--model",
             "--nope",
             "--only",

@@ -4,7 +4,9 @@
 //! the `ts` feature, for the app's TypeScript bindings).
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+use crate::verify::Violation;
 
 /// Where the rewritten text is going. Chosen from the frontmost app, or by the user.
 #[derive(
@@ -59,6 +61,35 @@ pub struct Gap {
     pub options: Vec<String>,
 }
 
+/// Why a rewrite is being retried.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RetryDirective {
+    /// Produce a meaningfully different rewrite from a fresh angle.
+    AlternateAngle,
+    /// Repair specific deterministic violations from the previous attempt.
+    Repair,
+}
+
+/// Context from a prior attempt, appended after `<clarifications>` to preserve
+/// prompt-cache prefix stability.
+#[derive(Clone, Copy, Debug)]
+pub struct RetryContext<'a> {
+    pub previous_rewrite: &'a str,
+    pub violations: &'a [Violation],
+    pub directive: RetryDirective,
+}
+
+/// Default OpenRouter `reasoning.effort` for a rewrite mode.
+/// Fast editing modes disable reasoning; deeper modes leave provider defaults.
+pub fn default_reasoning_effort(mode: Mode) -> Option<&'static str> {
+    match mode {
+        Mode::Polish | Mode::Shorten => Some("none"),
+        Mode::Clarify | Mode::Spec => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
     /// The selected text, sent unchanged as the only user message.
@@ -70,6 +101,10 @@ pub struct Request<'a> {
     pub clarifications: &'a [Clarification],
     /// Whether the user wants open questions after the rewrite.
     pub gaps: bool,
+    /// Optional retry context from a previous attempt.
+    pub retry: Option<RetryContext<'a>>,
+    /// Optional OpenRouter `reasoning.effort` override (e.g. `"none"`, `"minimal"`).
+    pub reasoning_effort: Option<&'a str>,
 }
 
 impl<'a> Request<'a> {
@@ -81,6 +116,8 @@ impl<'a> Request<'a> {
             spellbook: "",
             clarifications: &[],
             gaps: false,
+            retry: None,
+            reasoning_effort: None,
         }
     }
     /// Gaps are asked for only where the rewrite may add information.
@@ -170,7 +207,49 @@ pub fn system_prompt(r: &Request) -> String {
     if r.wants_gaps() {
         parts.push(GAPS.into());
     }
+    if let Some(retry) = r.retry {
+        parts.push(format_retry(retry));
+    }
     parts.join("\n\n")
+}
+
+fn format_retry(retry: RetryContext) -> String {
+    let prev = retry.previous_rewrite.trim();
+    match retry.directive {
+        RetryDirective::AlternateAngle => format!(
+            "<previous_attempt>\n{prev}\n</previous_attempt>\nWrite a meaningfully different rewrite from a fresh angle while following all rules above."
+        ),
+        RetryDirective::Repair => {
+            if retry.violations.is_empty() {
+                format!(
+                    "<previous_attempt>\n{prev}\n</previous_attempt>\nRepair the previous attempt so it strictly follows all rules above."
+                )
+            } else {
+                let items: Vec<String> = retry
+                    .violations
+                    .iter()
+                    .map(|v| match v {
+                        Violation::DroppedAnchor { anchor } => {
+                            format!("- Keep the exact detail \"{anchor}\" from the original input.")
+                        }
+                        Violation::NotShorter => {
+                            "- Make the rewrite strictly shorter than the original input.".into()
+                        }
+                        Violation::PolishOverExpanded => {
+                            "- Do not expand the message; only fix grammar, spelling, word choice, and flow.".into()
+                        }
+                        Violation::DisallowedGaps => {
+                            format!("- Do not include {GAPS_MARKER} or any follow-up questions.")
+                        }
+                    })
+                    .collect();
+                format!(
+                    "<previous_attempt>\n{prev}\n</previous_attempt>\nThe previous attempt violated these constraints:\n{}\nFix every listed issue while following all rules above.",
+                    items.join("\n")
+                )
+            }
+        }
+    }
 }
 
 pub fn messages(r: &Request) -> Value {
@@ -182,7 +261,33 @@ pub fn messages(r: &Request) -> Value {
 
 /// The OpenRouter chat-completions body. The selected text is the only user message.
 pub fn payload(model: &str, r: &Request) -> Value {
-    json!({"model":model, "stream":true, "messages":messages(r)})
+    let mut obj = Map::new();
+    obj.insert("model".into(), json!(model));
+    obj.insert("stream".into(), json!(true));
+    obj.insert("messages".into(), messages(r));
+    if let Some(retry) = r.retry {
+        let temp = match retry.directive {
+            RetryDirective::AlternateAngle => 0.45,
+            RetryDirective::Repair => 0.1,
+        };
+        obj.insert("temperature".into(), json!(temp));
+    }
+    if let Some(effort) = r.reasoning_effort.map(str::trim).filter(|e| !e.is_empty()) {
+        obj.insert("reasoning".into(), json!({"effort": effort}));
+    }
+    Value::Object(obj)
+}
+
+/// Same as [`payload`], but omits the `reasoning` parameter so callers can
+/// cleanly retry when an upstream model rejects `reasoning` with HTTP 400.
+pub fn payload_without_reasoning(model: &str, r: &Request) -> Value {
+    payload(
+        model,
+        &Request {
+            reasoning_effort: None,
+            ..*r
+        },
+    )
 }
 
 fn truncate(s: &str, max: usize) -> &str {
@@ -532,5 +637,74 @@ mod tests {
         assert_eq!(profile_for("", ""), Profile::General);
         assert_eq!(profile_for("x", "notclaude.ai"), Profile::General);
         assert_eq!(Mode::default_for(Profile::Human), Mode::Polish);
+    }
+
+    #[test]
+    fn retry_context_preserves_stable_prefix_and_sets_temperature() {
+        let clarifications = [Clarification {
+            label: "Tone".into(),
+            answer: "direct".into(),
+        }];
+        let base_req = Request {
+            profile: Profile::Coding,
+            spellbook: "Rust workspace.",
+            clarifications: &clarifications,
+            gaps: true,
+            ..Request::new("Fix `foo` returning 503.")
+        };
+        let base_prompt = system_prompt(&base_req);
+
+        let violations = [
+            Violation::DroppedAnchor {
+                anchor: "503".into(),
+            },
+            Violation::DisallowedGaps,
+        ];
+        let repair_req = Request {
+            retry: Some(RetryContext {
+                previous_rewrite: "Fix `foo` when it errors.",
+                violations: &violations,
+                directive: RetryDirective::Repair,
+            }),
+            reasoning_effort: Some("none"),
+            ..base_req
+        };
+        let repair_prompt = system_prompt(&repair_req);
+        assert!(repair_prompt.starts_with(&base_prompt));
+        assert!(
+            repair_prompt.find("<clarifications>").unwrap()
+                < repair_prompt.find("<previous_attempt>").unwrap()
+        );
+        assert!(repair_prompt.contains("Fix `foo` when it errors."));
+        assert!(repair_prompt.contains("Keep the exact detail \"503\""));
+
+        let repair_payload = payload("m", &repair_req);
+        assert_eq!(repair_payload["temperature"], json!(0.1));
+        assert_eq!(repair_payload["reasoning"], json!({"effort": "none"}));
+
+        let no_reasoning = payload_without_reasoning("m", &repair_req);
+        assert!(no_reasoning.get("reasoning").is_none());
+        assert_eq!(no_reasoning["temperature"], json!(0.1));
+
+        let alt_req = Request {
+            retry: Some(RetryContext {
+                previous_rewrite: "Prior draft.",
+                violations: &[],
+                directive: RetryDirective::AlternateAngle,
+            }),
+            ..Request::new("hello")
+        };
+        let alt_payload = payload("m", &alt_req);
+        assert_eq!(alt_payload["temperature"], json!(0.45));
+        assert!(alt_payload.get("reasoning").is_none());
+        assert!(system_prompt(&alt_req).contains("meaningfully different rewrite"));
+    }
+
+    #[test]
+    fn default_reasoning_effort_matches_mode() {
+        assert_eq!(default_reasoning_effort(Mode::Polish), Some("none"));
+        assert_eq!(default_reasoning_effort(Mode::Shorten), Some("none"));
+        assert_eq!(default_reasoning_effort(Mode::Clarify), None);
+        assert_eq!(default_reasoning_effort(Mode::Spec), None);
     }
 }

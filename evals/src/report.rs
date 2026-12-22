@@ -1,8 +1,9 @@
 //! Aggregation, the saved JSON run, the Markdown summary and baseline diffs.
 
 use crate::judge::FLAGS;
-use crate::run::{CaseResult, Status};
+use crate::run::{CaseResult, DownstreamOutcome, Status};
 use serde::{Deserialize, Serialize};
+use spellcraft_core::verify::Violation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -41,11 +42,35 @@ pub struct Summary {
     pub flags: BTreeMap<String, usize>,
     /// Cases with at least one model-free check failure.
     pub check_failures: usize,
+    /// Total deterministic verifier violations across evaluated cases.
+    pub verify_violations: usize,
+    /// Number of evaluated cases with at least one deterministic verifier violation.
+    pub verify_violation_cases: usize,
+    /// Fraction of evaluated cases with at least one deterministic verifier violation.
+    pub verify_violation_rate: Option<f64>,
+    /// Mean score across scored cases (uses per-case `mean_score` when multi-trial).
+    pub mean_score: Option<f64>,
+    /// Cases that flipped between score 2 and <2 across trials.
+    pub flaky_cases: usize,
+    /// Number of cases that executed Turn-2 clarification simulation.
+    pub turn2_total: usize,
+    /// Number of Turn-2 simulations that integrated the answer without repeating the gap.
+    pub turn2_passed: usize,
+    /// Turn-2 clarification pass rate (`turn2_passed / turn2_total`).
+    pub turn2_pass_rate: Option<f64>,
+    /// Number of cases with completed position-debiased downstream evaluations.
+    pub downstream_evaluated: usize,
+    pub downstream_wins: usize,
+    pub downstream_ties: usize,
+    pub downstream_losses: usize,
+    /// Position-debiased downstream win rate in [0.0, 1.0].
+    pub downstream_win_rate: Option<f64>,
     pub errors: usize,
     pub unjudged: usize,
     pub skipped: usize,
     pub rewrite_cost: f64,
     pub judge_cost: f64,
+    pub extra_cost: f64,
     pub cost: f64,
     pub median_latency_ms: Option<u64>,
     pub median_first_token_ms: Option<u64>,
@@ -76,6 +101,11 @@ pub fn summarize(results: &[CaseResult]) -> Summary {
         flags: FLAGS.iter().map(|f| (f.to_string(), 0)).collect(),
         ..Default::default()
     };
+    let mut evaluated_rewrites = 0usize;
+    let mut mean_score_sum = 0.0f64;
+    let mut mean_score_count = 0usize;
+    let mut downstream_score_sum = 0.0f64;
+
     for r in results {
         match r.status {
             Status::Skipped => {
@@ -83,8 +113,13 @@ pub fn summarize(results: &[CaseResult]) -> Summary {
                 continue;
             }
             Status::Error => s.errors += 1,
-            Status::Unjudged => s.unjudged += 1,
-            Status::Ok => (),
+            Status::Unjudged => {
+                s.unjudged += 1;
+                evaluated_rewrites += 1;
+            }
+            Status::Ok => {
+                evaluated_rewrites += 1;
+            }
         }
         s.total.add(r);
         s.by_profile.entry(name(&r.profile)).or_default().add(r);
@@ -95,10 +130,46 @@ pub fn summarize(results: &[CaseResult]) -> Summary {
         if !r.checks.is_empty() {
             s.check_failures += 1;
         }
+        if !r.verify_violations.is_empty() {
+            s.verify_violations += r.verify_violations.len();
+            s.verify_violation_cases += 1;
+        }
+        if let Some(m) = r.mean_score.or_else(|| r.score.map(f64::from)) {
+            mean_score_sum += m;
+            mean_score_count += 1;
+        }
+        if r.flaky {
+            s.flaky_cases += 1;
+        }
+        if let Some(t2) = &r.turn2 {
+            s.turn2_total += 1;
+            if t2.passed {
+                s.turn2_passed += 1;
+            }
+            s.extra_cost += t2.cost.unwrap_or(0.0);
+        }
+        if let Some(ds) = &r.downstream {
+            s.extra_cost += ds.cost.unwrap_or(0.0);
+            if let Some(score) = ds.score {
+                s.downstream_evaluated += 1;
+                downstream_score_sum += score;
+                match ds.outcome {
+                    Some(DownstreamOutcome::Win) => s.downstream_wins += 1,
+                    Some(DownstreamOutcome::Loss) => s.downstream_losses += 1,
+                    Some(DownstreamOutcome::Tie) | None => s.downstream_ties += 1,
+                }
+            }
+        }
         s.rewrite_cost += r.rewrite_cost.unwrap_or(0.0);
         s.judge_cost += r.judge_cost.unwrap_or(0.0);
     }
-    s.cost = s.rewrite_cost + s.judge_cost;
+    s.verify_violation_rate = (evaluated_rewrites > 0)
+        .then(|| s.verify_violation_cases as f64 / evaluated_rewrites as f64);
+    s.mean_score = (mean_score_count > 0).then(|| mean_score_sum / mean_score_count as f64);
+    s.turn2_pass_rate = (s.turn2_total > 0).then(|| s.turn2_passed as f64 / s.turn2_total as f64);
+    s.downstream_win_rate =
+        (s.downstream_evaluated > 0).then(|| downstream_score_sum / s.downstream_evaluated as f64);
+    s.cost = s.rewrite_cost + s.judge_cost + s.extra_cost;
     let ok = || {
         results
             .iter()
@@ -117,12 +188,20 @@ pub struct Run {
     pub created: String,
     pub rewrite_model: String,
     pub judge_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstream_model: Option<String>,
+    #[serde(default = "default_trials")]
+    pub trials: usize,
     pub cases_file: String,
     pub budget: f64,
     /// Hash of every selected case's request. Changes whenever the system prompt or a case changes.
     pub prompt_fingerprint: String,
     pub summary: Summary,
     pub results: Vec<CaseResult>,
+}
+
+fn default_trials() -> usize {
+    1
 }
 
 fn pct(g: &Group) -> String {
@@ -137,6 +216,15 @@ fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
 }
 
+fn format_violation(v: &Violation) -> String {
+    match v {
+        Violation::DroppedAnchor { anchor } => format!("dropped_anchor({anchor})"),
+        Violation::NotShorter => "not_shorter".into(),
+        Violation::PolishOverExpanded => "polish_over_expanded".into(),
+        Violation::DisallowedGaps => "disallowed_gaps".into(),
+    }
+}
+
 pub fn markdown(run: &Run) -> String {
     let s = &run.summary;
     let mut o = String::new();
@@ -146,11 +234,53 @@ pub fn markdown(run: &Run) -> String {
         "Rewrite model `{}` · judge `{}` · prompt `{}`\n",
         run.rewrite_model, run.judge_model, run.prompt_fingerprint
     );
+    let verify_rate = s
+        .verify_violation_rate
+        .map_or("–".into(), |r| format!("{:.0}%", r * 100.0));
     let _ = writeln!(
         o,
-        "**Score {}/{} ({})** over {} scored cases · {} errors · {} unjudged · {} skipped (budget) · {} with check failures\n",
-        s.total.score, s.total.max, pct(&s.total), s.total.scored, s.errors, s.unjudged, s.skipped, s.check_failures
+        "**Score {}/{} ({})** over {} scored cases · {} errors · {} unjudged · {} skipped (budget) · {} with check failures · {} verify violations ({} of cases)\n",
+        s.total.score,
+        s.total.max,
+        pct(&s.total),
+        s.total.scored,
+        s.errors,
+        s.unjudged,
+        s.skipped,
+        s.check_failures,
+        s.verify_violations,
+        verify_rate
     );
+    if run.trials > 1 || s.flaky_cases > 0 {
+        let mean = s.mean_score.map_or("–".into(), |m| format!("{m:.2}/2.00"));
+        let _ = writeln!(
+            o,
+            "Trials: {} · mean score {} · flaky cases: {}\n",
+            run.trials.max(1),
+            mean,
+            s.flaky_cases
+        );
+    }
+    if let Some(rate) = s.turn2_pass_rate {
+        let _ = writeln!(
+            o,
+            "Turn-2 clarification pass rate: {}/{} ({:.0}%)\n",
+            s.turn2_passed,
+            s.turn2_total,
+            rate * 100.0
+        );
+    }
+    if let Some(rate) = s.downstream_win_rate {
+        let _ = writeln!(
+            o,
+            "Downstream win rate: {:.0}% ({}W / {}T / {}L over {} cases)\n",
+            rate * 100.0,
+            s.downstream_wins,
+            s.downstream_ties,
+            s.downstream_losses,
+            s.downstream_evaluated
+        );
+    }
     let _ = writeln!(
         o,
         "Cost ${:.4} (rewrites ${:.4}, judge ${:.4}) of ${:.2} budget · median latency {} · median first text {}\n",
@@ -179,7 +309,11 @@ pub fn markdown(run: &Run) -> String {
         .results
         .iter()
         .filter(|r| {
-            r.score.is_some_and(|s| s < 2) || r.status == Status::Unjudged || !r.checks.is_empty()
+            r.score.is_some_and(|s| s < 2)
+                || r.status == Status::Unjudged
+                || !r.checks.is_empty()
+                || !r.verify_violations.is_empty()
+                || r.flaky
         })
         .collect();
     if !weak.is_empty() {
@@ -187,6 +321,10 @@ pub fn markdown(run: &Run) -> String {
         for r in weak {
             let score = r.score.map_or("–".into(), |s| s.to_string());
             let flags = r.flags.iter().cloned().collect::<Vec<_>>().join(", ");
+            let mut checks = r.checks.clone();
+            for v in &r.verify_violations {
+                checks.push(format!("verify: {}", format_violation(v)));
+            }
             let reason = r.error.as_deref().unwrap_or(&r.reason);
             let _ = writeln!(
                 o,
@@ -194,7 +332,7 @@ pub fn markdown(run: &Run) -> String {
                 r.id,
                 score,
                 flags,
-                cell(&r.checks.join("; ")),
+                cell(&checks.join("; ")),
                 cell(reason)
             );
         }

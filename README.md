@@ -67,7 +67,7 @@ You can change the main shortcut in **Settings**.
 
 ## Shape the rewrite
 
-**Destination.** Spellcraft guesses where the text is going from the app you're in (and on macOS, the website): **Coding agent**, **Chat assistant**, **Image generator**, **Person** or **General**. Each uses different rules. A coding prompt gets a clear scope, a "read the relevant code first" step and a way to check the result. A message to a person is only polished. Click the destination in the popup to change it. Spellcraft remembers your choice for that app.
+**Destination.** Spellcraft guesses where the text is going from the app you're in (and on macOS, the website): **Coding agent**, **Chat assistant**, **Image generator**, **Person** or **General**. Each uses different rules. A coding prompt gets a clear scope, a "read the relevant code first" step and a way to check the result. A message to a person is only polished. Click the destination in the popup to change it. Spellcraft remembers your choice for that app, or for the current site when it recognizes the host on macOS.
 
 **Mode.** Each destination remembers its mode.
 
@@ -78,11 +78,13 @@ You can change the main shortcut in **Settings**.
 | Spec    | Turns it into a short brief: goal, context, constraints, done when, out of scope |
 | Shorten | Tightens it                                                                      |
 
-**Clarifying questions.** When a missing detail would change the result, suggested answers appear under the rewrite (for example _Audience: customers_). Click one, or **Other…**, to rewrite with that detail. You can turn this off in Settings.
+**Clarifying questions.** When a missing detail would change the result, suggested answers appear under the rewrite (for example _Audience: customers_). Choose a suggestion or type your own with **Other…**. For multiple questions, select the answers you want and click **Apply** to send them together. Remove an applied answer with × to rewrite without it. You can turn this off in Settings.
 
 **Spellbook.** Short notes about you (up to 600 characters each), either for everything or for one destination, for example "I write Rust" for Coding. Spellcraft adds them only where they apply.
 
-**Show changes.** Highlights what the rewrite added or removed.
+**Show changes.** Click a highlighted change to revert it. Click it again to restore it. Copy and Replace use the edits you kept.
+
+**Fix.** If Spellcraft flags a missing detail or a rewrite that missed a mode requirement, review the warning. Choose **Fix** to ask the model to correct it.
 
 ## Settings
 
@@ -97,7 +99,8 @@ Open **Settings…** from the menu bar or tray to:
 
 ## Privacy
 
-- Only the text you rewrite, plus the rewrite instructions and any Spellbook notes for that destination, is sent to OpenRouter, and only when you press the shortcut or submit. Selecting text alone sends nothing.
+- A rewrite sends the draft, instructions, relevant Spellbook notes and clarifying answers to OpenRouter. Changing modes or destinations and applying answers can start another paid request. **Retry** and **Fix** can also send the previous attempt. Selecting text alone sends nothing.
+- Spellcraft masks recognized credentials before sending a draft. Copy and Replace restore matching placeholders locally. A warning appears if a placeholder is missing. Detection can miss secrets, so remove sensitive material before rewriting and check the result before sharing it.
 - The app name and web address are used on your device to pick a destination. They are never sent.
 - Your key stays in the macOS Keychain or Windows Credential Manager.
 - There's no prompt history, account or analytics. A local log records errors, never your text or key:
@@ -108,6 +111,9 @@ Open **Settings…** from the menu bar or tray to:
 
 **Replace put the rewrite in the popup instead of my app.**
 Spellcraft only writes into another app when it can confirm the same field still holds the same selected text. If it can't, for example because the selection changed, the target is a terminal or the app doesn't allow it, the rewrite goes into the popup so you can edit it or Copy it. On Windows, direct Replace works in standard Windows text boxes. Most other apps support Copy only.
+
+**Replace in Antigravity on macOS.**
+Select the words to change in the Agent input and leave the selection in place until Replace finishes. If Antigravity ignores both direct edits, Spellcraft can use Antigravity’s Paste command for that selection. This temporarily puts the rewrite on the Mac clipboard. Spellcraft saves the previous contents in memory and restores them unless the clipboard changes. If the clipboard can't be preserved or the edit can't be confirmed, check the original field before using Copy and pasting manually.
 
 **The popup opens empty.**
 Spellcraft couldn't read the selection. On macOS, check that Spellcraft is on under **System Settings › Privacy & Security › Accessibility**. Some apps don't share their selection at all. Paste your text into the popup instead. To see the reason on macOS, run this command while you press the shortcut. It logs only the reason and the text length.

@@ -67,6 +67,8 @@ impl Case {
             spellbook: &self.spellbook,
             clarifications: &self.clarifications,
             gaps: self.gaps,
+            retry: None,
+            reasoning_effort: crate::prompt::default_reasoning_effort(self.mode),
         }
     }
 }

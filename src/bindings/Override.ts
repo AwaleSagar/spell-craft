@@ -2,6 +2,6 @@
 import type { Profile } from "./Profile";
 
 /**
- * The destination the user picked for an app, remembered by bundle id.
+ * The destination the user picked for an app (or app+site), remembered by override key.
  */
 export type Override = { profile: Profile, app: string, };
