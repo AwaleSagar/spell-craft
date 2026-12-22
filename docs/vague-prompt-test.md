@@ -28,7 +28,7 @@ Only the top six models from run 1 were scored again in run 2. The times cover t
 
 ## Method
 
-- **Request:** exactly what the app sends: the `INSTRUCTION` system prompt from [prompt.rs](../core/src/prompt.rs) plus the raw selected text, streamed, using each model's default settings. The only extra field asked for usage data.
+- **Request:** exactly what the app sent at the time: its single `INSTRUCTION` system prompt, since replaced by the rules in [prompt.rs](../core/src/prompt.rs), plus the raw selected text, streamed, using each model's default settings. The only extra field asked for usage data.
 - **Inputs:** `help`, `make it better`, `explain`, `summarize`, `ideas?`, `is this good`, `fix the thing from yesterday`, `why is it slow`, `idk something about marketing`, `write something for the launch`, `can u do the email thing again but nicer`, `plan my week`, `code for login`, `write a poem`, `tell me about it`, `mejóralo`.
 - **Scoring:** model names were replaced with shuffled letters, and the shuffle was redone for run 2. Each rewrite scored:
   - **2:** a faithful, useful message, ready to paste, in the user's voice and language.

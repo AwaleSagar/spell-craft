@@ -63,7 +63,7 @@ This runs capture and Replace against each installed Chrome, Edge, Firefox, Brav
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored browsers --nocapture
 ```
 
-On 22 and 23 December 2026, all 17 checks passed in Chrome, Edge, Brave and Firefox 162 on Windows 11. They cover text boxes, rich editors, an editor in a frame, a custom paste handler, placeholders, read-only and password fields, a web terminal, text that changes while the popup is open, Undo and restoring the clipboard. This test calls the app's own code with a stand-in popup. Opera and Vivaldi have not been run.
+On 22 and 23 December 2026, all 17 checks passed in Chrome, Edge, Brave and Firefox 162 on Windows 11. They cover text boxes, rich editors, an editor in a frame, a custom paste handler, placeholders, read-only and password fields, a web terminal, text that changes while the popup is open, Undo and restoring the clipboard. This test calls the app's own code with a stand-in popup. Opera and Vivaldi have not been run. CI repeats it in Chrome, Edge and Firefox on every push to `main`.
 
 Two more tests press the real Ctrl+Shift+U with the installed, running Spellcraft. Both make small paid requests.
 

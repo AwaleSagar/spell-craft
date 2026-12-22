@@ -1,10 +1,10 @@
 # Prompt enhancement: research and proposals for Spellcraft
 
-21 Dec 2026
+21 Dec 2026. A record of the research and proposals from that day. Destinations, modes, Spellbook and clarifying questions have since shipped, and the prompt code moved from `router.rs` to [prompt.rs](../core/src/prompt.rs).
 
 **Main finding: missing information, not wording, limits Spellcraft's rewrites.** The [live test](live-test-report.md) shows this clearly. `fix this its not working properly` became a cleaner sentence, but both answers still asked for the code. A rewriter that sees only the selected text can reorder and clarify it. It can't add facts the user never wrote down. The research below points the same way. The ideas with the most impact either supply context automatically or help the user supply it quickly. Better phrasing matters less.
 
-Spellcraft already applies several standard techniques. [`INSTRUCTION`](../core/src/prompt.rs) sets a role and fixes the speaker and recipient. It bans answering the prompt, keeps simple requests short, and gives two examples. The next gains come from three sources: what the rewriter knows about the destination, what it knows about the user, and what it can learn from them.
+Spellcraft already applies several standard techniques. The original single prompt, `INSTRUCTION`, sets a role and fixes the speaker and recipient. It bans answering the prompt, keeps simple requests short, and gives two examples. The next gains come from three sources: what the rewriter knows about the destination, what it knows about the user, and what it can learn from them.
 
 ## Part 1: What the research says
 

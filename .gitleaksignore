@@ -1,0 +1,4 @@
+# Made-up credentials in the tests for credential masking. One exact line each.
+1f642cc8f332c2b8d9eb38fd799303d383d8b091:core/src/redact.rs:jwt:527
+1f642cc8f332c2b8d9eb38fd799303d383d8b091:src-tauri/src/session.rs:generic-api-key:1498
+1f642cc8f332c2b8d9eb38fd799303d383d8b091:src-tauri/src/session.rs:generic-api-key:1556
