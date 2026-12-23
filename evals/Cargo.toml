@@ -12,4 +12,4 @@ description = "Regression eval harness for Spellcraft's rewrite prompt"
 spellcraft-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
