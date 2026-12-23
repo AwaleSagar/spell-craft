@@ -28,7 +28,6 @@ for published downloads and [the release guide](docs/releasing.md) for the proce
 
 - macOS 12 or later on Apple silicon, or Windows 10 or 11 x64. Spellcraft 0.3.0 and earlier can't check for updates, so install this version yourself.
 - The Windows installer is signed with a development certificate, so Windows may warn that the publisher is unknown.
-- **Check for Updates** and the links in **About Spellcraft** work only for people who can open this repository. While it's private, a check reports that it couldn't check for updates.
 
 ## [0.3.0] - 2026-12-23
 
