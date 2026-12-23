@@ -45,7 +45,7 @@ To remove the local trust later, open `certmgr.msc` as that Windows user. Match 
 Use Windows PowerShell to compare the download hash with `SHA256SUMS` from the same release. Check the installer signature before running it and the installed files afterwards. Substitute the downloaded filename.
 
 ```powershell
-$installer = "$HOME\Downloads\Spellcraft_0.3.0_x64-setup.exe"
+$installer = "$HOME\Downloads\Spellcraft_0.4.0_x64-setup.exe"
 Get-FileHash -Algorithm SHA256 $installer
 Get-AuthenticodeSignature $installer |
   Select-Object Status, SignerCertificate
