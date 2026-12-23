@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/AwaleSagar/spell-craft/security/advisories/new
+    about: Report vulnerabilities privately.
+  - name: User guide and troubleshooting
+    url: https://github.com/AwaleSagar/spell-craft/blob/main/docs/guide.md#troubleshooting
+    about: Check here first for common problems.

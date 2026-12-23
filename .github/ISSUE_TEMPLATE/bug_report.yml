@@ -1,0 +1,27 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove API keys and private text from anything you paste or attach. For security problems, use the private report link instead.
+  - type: textarea
+    id: version
+    attributes:
+      label: Version and system
+      description: In About Spellcraft, choose Copy Version Info and paste it here. In older versions, enter the app version and your operating system.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the app or website you were writing in.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
