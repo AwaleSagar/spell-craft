@@ -3,4 +3,4 @@
 /**
  * An answer the user gave to one of the model's open questions.
  */
-export type Clarification = { label: string, answer: string, };
+export type Clarification = { label: string, answer: string, evidence: boolean, };

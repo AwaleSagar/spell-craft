@@ -29,6 +29,8 @@ import {
   newPrompt,
   onRefresh,
   type Credits,
+  type DataPolicy,
+  type Project,
   type SettingAction,
   type Settings,
 } from "./ipc";
@@ -254,6 +256,198 @@ function SpellbookNote({
     </div>
   );
 }
+const REVIEW_DAYS = 90;
+const dataPolicyDescriptions: Record<DataPolicy, string> = {
+  no_collection:
+    "Only uses OpenRouter providers that do not collect your prompts.",
+  zero_retention: "Only uses OpenRouter providers with zero data retention.",
+  any: "Allows any OpenRouter provider for the selected model.",
+};
+function formatReviewed(
+  reviewed: number,
+  today: number,
+): { label: string; due: boolean } {
+  const days = Math.max(0, today - reviewed);
+  const label =
+    days === 0
+      ? "Reviewed today"
+      : days === 1
+        ? "Reviewed 1 day ago"
+        : `Reviewed ${days} days ago`;
+  return { label, due: days > REVIEW_DAYS };
+}
+function ProjectRow({
+  project,
+  today,
+  configure,
+}: {
+  project: Project;
+  today: number;
+  configure: Configure;
+}) {
+  const [name, setName] = useState(project.name);
+  const [notes, setNotes] = useState(project.notes);
+  const editing = useRef(false);
+  useEffect(() => {
+    if (!editing.current) {
+      setName(project.name);
+      setNotes(project.notes);
+    }
+  }, [project.name, project.notes]);
+  const count = length(notes);
+  const over = count > NOTE_LIMIT;
+  const dirty = name !== project.name || notes !== project.notes;
+  const review = formatReviewed(project.reviewed, today);
+  const notesId = `project-${project.id}-notes`;
+  const saveProject = async () => {
+    const trimmed = name.trim();
+    const ok = await configure(
+      "project.save",
+      JSON.stringify({ id: project.id, name: trimmed, notes }),
+    );
+    if (ok) {
+      editing.current = false;
+      setName(trimmed);
+    }
+  };
+  return (
+    <div className="project">
+      <div className="project-top">
+        <input
+          aria-label={`Name for ${project.name}`}
+          value={name}
+          onFocus={() => (editing.current = true)}
+          onBlur={() => (editing.current = dirty)}
+          onChange={(e) => setName(e.target.value)}
+        />
+        <span className={"project-review" + (review.due ? " due" : "")}>
+          {review.label}
+          {review.due ? " · Review suggested" : ""}
+        </span>
+      </div>
+      <textarea
+        id={notesId}
+        rows={2}
+        value={notes}
+        placeholder="Example: Uses TypeScript, Vite, and Playwright tests."
+        aria-label={`Notes for ${project.name}`}
+        aria-invalid={over}
+        aria-describedby={`${notesId}-count`}
+        onFocus={() => (editing.current = true)}
+        onBlur={() => (editing.current = dirty)}
+        onChange={(e) => setNotes(e.target.value)}
+      />
+      <div className="project-foot">
+        <span
+          id={`${notesId}-count`}
+          className={"count " + (over ? "danger" : "")}
+        >
+          {count}/{NOTE_LIMIT}
+        </span>
+        <div className="project-actions">
+          <button
+            type="button"
+            className="push"
+            aria-label={`Save ${project.name}`}
+            disabled={!dirty || !name.trim()}
+            onClick={() => void saveProject()}
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            className="push"
+            aria-label={`Mark ${project.name} reviewed`}
+            onClick={() => void configure("project.reviewed", project.id)}
+          >
+            Mark reviewed
+          </button>
+          <button
+            type="button"
+            className="push"
+            aria-label={`Remove ${project.name}`}
+            onClick={() => void configure("project.remove", project.id)}
+          >
+            Remove
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function Projects({
+  settings: s,
+  configure,
+}: {
+  settings: Settings;
+  configure: Configure;
+}) {
+  const [newName, setNewName] = useState("");
+  const add = async () => {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    if (await configure("project.add", trimmed)) setNewName("");
+  };
+  return (
+    <>
+      <div className="heading subgroup-head">
+        <h3 id="projects-title">Projects</h3>
+        <p>
+          Extra notes for one project. Pick the active project here or in the
+          popup.
+        </p>
+      </div>
+      <div className="group" aria-labelledby="projects-title">
+        {s.projects.length > 0 && (
+          <Row
+            title="Active project"
+            desc="Sent after Spellbook notes and before destination notes."
+          >
+            <select
+              aria-label="Active project"
+              value={s.active_project}
+              onChange={(e) => void configure("project.use", e.target.value)}
+            >
+              <option value="">No project</option>
+              {s.projects.map((p) => (
+                <option value={p.id} key={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </Row>
+        )}
+        <div className="row">
+          <form
+            className="project-add"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void add();
+            }}
+          >
+            <input
+              aria-label="New project name"
+              placeholder="Project name"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+            />
+            <button type="submit" className="push" disabled={!newName.trim()}>
+              Add project
+            </button>
+          </form>
+        </div>
+        {s.projects.map((p) => (
+          <ProjectRow
+            key={p.id}
+            project={p}
+            today={s.today}
+            configure={configure}
+          />
+        ))}
+      </div>
+    </>
+  );
+}
 function Spellbook({
   settings: s,
   configure,
@@ -298,6 +492,7 @@ function Spellbook({
           />
         ))}
       </div>
+      <Projects settings={s} configure={configure} />
     </section>
   );
 }
@@ -611,6 +806,26 @@ export function Preferences() {
                     checked={s.gaps}
                     toggle={() => configure("gaps", String(!s.gaps))}
                   />
+                </Row>
+                <Row
+                  icon={ShieldCheck}
+                  title="Provider privacy"
+                  desc={
+                    dataPolicyDescriptions[s.data_policy] ??
+                    dataPolicyDescriptions.no_collection
+                  }
+                >
+                  <select
+                    value={s.data_policy}
+                    aria-label="Provider privacy"
+                    onChange={(e) =>
+                      void configure("data_policy", e.target.value)
+                    }
+                  >
+                    <option value="no_collection">No data collection</option>
+                    <option value="zero_retention">Zero data retention</option>
+                    <option value="any">Any provider</option>
+                  </select>
                 </Row>
               </div>
             </section>

@@ -197,20 +197,23 @@ fn dry_run(args: &Args, cases: &[cases::Case], file_stamp: &str) -> Result<(), S
     let mut rows = Vec::new();
     let (mut total_sys, mut total_user, mut total_judge) = (0, 0, 0);
     println!("# Dry run · {} cases · no network\n", cases.len());
-    println!("| Case | Profile | Mode | Gaps asked | System chars | Input chars | ≈ Tokens in |\n|---|---|---|---|---:|---:|---:|");
+    println!("| Case | Profile | Mode | Gaps | Evidence | Change | System chars | Input chars | ≈ Tokens in |\n|---|---|---|---|---|---|---:|---:|---:|");
     for c in cases {
         let s = sizes(c);
         let payload = run::rewrite_payload(&args.model, c);
         let profile = payload_name(&c.profile);
         let mode = payload_name(&c.mode);
+        let req = c.request();
+        let change = c
+            .expect
+            .change
+            .map(|ch| payload_name(&ch))
+            .unwrap_or_else(|| "–".into());
         println!(
-            "| {} | {profile} | {mode} | {} | {} | {} | {:.0} |",
+            "| {} | {profile} | {mode} | {} | {} | {change} | {} | {} | {:.0} |",
             c.id,
-            if c.request().wants_gaps() {
-                "yes"
-            } else {
-                "no"
-            },
+            if req.wants_gaps() { "yes" } else { "no" },
+            if req.wants_evidence() { "yes" } else { "no" },
             s.system,
             s.user,
             budget::tokens(s.system + s.user)

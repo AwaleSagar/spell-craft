@@ -22,6 +22,10 @@ test.beforeEach(async ({ page }) => {
       login: false,
       gaps: true,
       credits: false,
+      data_policy: "no_collection",
+      today: 20810,
+      projects: [],
+      active_project: "",
       spellbook: "",
       notes: {},
       modes: {},
@@ -30,10 +34,12 @@ test.beforeEach(async ({ page }) => {
         "com.tinyspeck.slackmacgap": { profile: "human", app: "Slack" },
       },
     };
+    let nextProject = 1;
     w.commands = [];
     w.configs = [];
     w.creditCalls = 0;
     w.creditResult = { remaining: 17.5, scope: "account" };
+    w.actError = "";
     w.__TAURI_INTERNALS__ = {
       transformCallback: (fn: Function) => fn,
       invoke: async (cmd: string, args: any = {}) => {
@@ -62,6 +68,63 @@ test.beforeEach(async ({ page }) => {
           } else if (action === "forget") {
             state.overrides = { ...state.overrides };
             delete state.overrides[value];
+          } else if (action === "data_policy") {
+            if (!["no_collection", "zero_retention", "any"].includes(value))
+              throw "Invalid privacy setting.";
+            state.data_policy = value;
+          } else if (action === "project.add") {
+            const name = value.trim();
+            if (!name || [...name].length > 40)
+              throw "Project name must be 1 to 40 characters.";
+            if (state.projects.length >= 20)
+              throw "You can save up to 20 projects.";
+            if (
+              state.projects.some(
+                (p: any) => p.name.toLowerCase() === name.toLowerCase(),
+              )
+            )
+              throw "A project with that name already exists.";
+            state.projects = [
+              ...state.projects,
+              {
+                id: `p${nextProject++}`,
+                name,
+                notes: "",
+                reviewed: state.today,
+              },
+            ];
+          } else if (action === "project.save") {
+            const next = JSON.parse(value);
+            const name = String(next.name ?? "").trim();
+            const notes = String(next.notes ?? "");
+            if (!name || [...name].length > 40)
+              throw "Project name must be 1 to 40 characters.";
+            if ([...notes].length > 600)
+              throw "Keep notes under 600 characters.";
+            if (
+              state.projects.some(
+                (p: any) =>
+                  p.id !== next.id &&
+                  p.name.toLowerCase() === name.toLowerCase(),
+              )
+            )
+              throw "A project with that name already exists.";
+            state.projects = state.projects.map((p: any) =>
+              p.id === next.id
+                ? { ...p, name, notes, reviewed: state.today }
+                : p,
+            );
+          } else if (action === "project.reviewed") {
+            state.projects = state.projects.map((p: any) =>
+              p.id === value ? { ...p, reviewed: state.today } : p,
+            );
+          } else if (action === "project.remove") {
+            state.projects = state.projects.filter((p: any) => p.id !== value);
+            if (state.active_project === value) state.active_project = "";
+          } else if (action === "project.use") {
+            if (value && !state.projects.some((p: any) => p.id === value))
+              throw "Unknown project.";
+            state.active_project = value;
           } else if (action === "finish") state.onboarded = true;
           else if (action === "key") state.connected = true;
           else if (action === "access") state.access = true;
@@ -79,8 +142,16 @@ test.beforeEach(async ({ page }) => {
             warnings: [],
             masked_secrets: 0,
             stream_phase: "idle",
+            change: "full",
+            assumptions: [],
+            rejected: [],
+            projects: [],
+            project: "",
           };
-        if (cmd === "act") w.commands.push(args);
+        if (cmd === "act") {
+          w.commands.push(args);
+          if (w.actError && args.action !== "check") throw w.actError;
+        }
       },
     };
   });
@@ -1117,3 +1188,570 @@ test("keyboard navigation previews modes without starting a rewrite", async ({
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: /Destination/ })).toBeFocused();
 });
+
+test("image lint hint matches single visual description Spec wording", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    id: 1,
+    revision: 1,
+    phase: "input",
+    manual: true,
+    profile: "image",
+    mode: "polish",
+    warnings: [],
+    masked_secrets: 0,
+    stream_phase: "idle",
+  });
+  const textarea = page.locator("textarea");
+  await textarea.fill("Please draw a lighthouse at dusk");
+  await expect(
+    page.getByText(
+      "Spec mode writes one detailed visual description, without labeled sections (aspect ratio only if given).",
+    ),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Use Spec" }).click();
+  expect(await acts(page)).toEqual([{ id: 1, action: "mode", value: "spec" }]);
+  await expect(textarea).toBeFocused();
+});
+
+test("evidence paste, keyboard flow, limit count, errors, and staged answers", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    ...ready,
+    gaps: [
+      { label: "Audience", options: ["developers", "customers"] },
+      { label: "Error message", options: [], evidence: true },
+    ],
+  });
+
+  // Stage an ordinary answer first.
+  const devs = page
+    .getByRole("group", { name: "Audience" })
+    .getByRole("button", { name: "developers" });
+  await devs.click();
+  await expect(devs).toHaveAttribute("data-staged", "true");
+  await expect(page.getByRole("button", { name: "Apply 1" })).toBeVisible();
+
+  // Open the evidence paste field.
+  const pasteBtn = page.getByRole("button", { name: "Paste Error message" });
+  await pasteBtn.click();
+  const field = page.getByLabel("Evidence for Error message");
+  await expect(field).toBeFocused();
+  await expect(
+    page.getByText("Attached word for word. Credentials are masked."),
+  ).toBeVisible();
+  await expect(page.getByText("0/8000")).toBeVisible();
+  const fontFamily = await field.evaluate(
+    (el) => getComputedStyle(el).fontFamily,
+  );
+  expect(fontFamily.toLowerCase()).toMatch(/mono|menlo|consolas/);
+
+  // Escape closes only the evidence field and returns focus to Paste….
+  await page.keyboard.press("Escape");
+  await expect(field).toHaveCount(0);
+  await expect(pasteBtn).toBeFocused();
+  expect(await acts(page)).toEqual([]);
+
+  // Reopen, check Enter adds a newline, and test near/over limit count.
+  await pasteBtn.click();
+  await field.fill("line1");
+  await field.press("Enter");
+  await field.type("  line2");
+  await expect(field).toHaveValue("line1\n  line2");
+  await expect(page.getByText("13/8000")).toBeVisible();
+  await page.screenshot({ path: info.outputPath("popup-evidence-editor.png") });
+
+  await field.fill("a".repeat(7200));
+  await expect(page.getByText("7200/8000")).toHaveClass(/near/);
+  await field.fill("a".repeat(8001));
+  await expect(page.getByText("8001/8000")).toHaveClass(/danger/);
+  await expect(field).toHaveAttribute("aria-invalid", "true");
+
+  // Error on Attach surfaces clearly without wiping rewrite or staged answers.
+  await page.evaluate(() => {
+    (window as any).actError = "Evidence must be 8,000 characters or fewer.";
+  });
+  await page.getByRole("button", { name: "Attach" }).click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "Evidence must be 8,000 characters or fewer.",
+  );
+  await expect(
+    page.getByText("Fix the login bug and verify it."),
+  ).toBeVisible();
+  await expect(field).toHaveValue("a".repeat(8001));
+  await expect(devs).toHaveAttribute("data-staged", "true");
+  await expect(page.getByRole("button", { name: "Apply 1" })).toBeVisible();
+
+  // Attach with Cmd+Enter while answers are staged sends one clarify_batch
+  // containing both the staged answer and the evidence (so a new id never drops
+  // staged answers).
+  await page.evaluate(() => {
+    (window as any).actError = "";
+  });
+  await field.fill("TypeError: boom\n  at auth.ts:12\n\n  at main.ts:4");
+  await field.press("Meta+Enter");
+  await expect(field).toHaveCount(0);
+  const allActs = await acts(page);
+  const last = allActs.at(-1);
+  expect(last.action).toBe("clarify_batch");
+  expect(JSON.parse(last.value)).toEqual([
+    { label: "Audience", answer: "developers" },
+    {
+      label: "Error message",
+      answer: "TypeError: boom\n  at auth.ts:12\n\n  at main.ts:4",
+      evidence: true,
+    },
+  ]);
+  expect(allActs.filter((a: any) => a.action === "clarify_batch")).toHaveLength(
+    2,
+  );
+  // Simulate the backend publishing a new id (which resets staged state).
+  await emit(page, {
+    ...ready,
+    id: 2,
+    revision: 1,
+    gaps: [],
+    clarifications: [
+      { label: "Audience", answer: "developers", evidence: false },
+      {
+        label: "Error message",
+        answer: "TypeError: boom\n  at auth.ts:12\n\n  at main.ts:4",
+        evidence: true,
+      },
+    ],
+  });
+  await expect(
+    page.getByText("Included when you copy or replace"),
+  ).toBeVisible();
+  const toggle = page.getByRole("button", { name: /Error message.*4 lines/ });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".attachment-pre")).toHaveCount(0);
+  await page.screenshot({
+    path: info.outputPath("popup-evidence-collapsed.png"),
+  });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator(".attachment-pre")).toHaveText(
+    "TypeError: boom\n  at auth.ts:12\n\n  at main.ts:4",
+  );
+  await page.getByRole("button", { name: "Remove Error message" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 2,
+    action: "unclarify",
+    value: "Error message",
+  });
+});
+
+test("attaching evidence with no staged answers sends a single clarify payload", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    ...ready,
+    gaps: [{ label: "Error message", options: [], evidence: true }],
+  });
+  await page.getByRole("button", { name: "Paste Error message" }).click();
+  const field = page.getByLabel("Evidence for Error message");
+  await field.fill("boom\n  at line 9");
+  await page.getByRole("button", { name: "Attach" }).click();
+  await expect(field).toHaveCount(0);
+  expect(await acts(page)).toEqual([
+    {
+      id: 1,
+      action: "clarify",
+      value: JSON.stringify({
+        label: "Error message",
+        answer: "boom\n  at line 9",
+        evidence: true,
+      }),
+    },
+  ]);
+});
+
+test("Windows evidence editor uses Ctrl+Enter to attach and Enter for newlines", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup&windows");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    ...ready,
+    gaps: [{ label: "Failing test", options: [], evidence: true }],
+  });
+  await page.getByRole("button", { name: "Paste Failing test" }).click();
+  const field = page.getByLabel("Evidence for Failing test");
+  await field.fill("test_one");
+  await field.press("Enter");
+  await field.type("FAILED");
+  await field.press("Control+Enter");
+  const last = (await acts(page)).at(-1);
+  expect(last.action).toBe("clarify");
+  expect(JSON.parse(last.value)).toEqual({
+    label: "Failing test",
+    answer: "test_one\nFAILED",
+    evidence: true,
+  });
+});
+
+test("right-sized rewrite states for unchanged, light, and full", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+
+  // Unchanged: quiet notice, Copy default, Replace not default, Rewrite anyway.
+  await emit(page, {
+    ...ready,
+    change: "unchanged",
+    text: "fix login bug",
+    original: "fix login bug",
+  });
+  await expect(page.getByText("Looks good. No changes needed.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy" })).toHaveClass(
+    /default/,
+  );
+  await expect(page.getByRole("button", { name: "Replace" })).not.toHaveClass(
+    /default/,
+  );
+  await expect(page.getByRole("button", { name: "Show changes" })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Rewrite anyway" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "retry",
+    value: "",
+  });
+
+  // Unchanged with attached evidence: output differs from input, so keep
+  // Replace as default and note that evidence is attached.
+  await emit(page, {
+    ...ready,
+    revision: 2,
+    change: "unchanged",
+    text: "fix login bug",
+    original: "fix login bug",
+    clarifications: [
+      { label: "Error message", answer: "TypeError: boom", evidence: true },
+    ],
+  });
+  await expect(page.getByText("Looks good. Evidence attached.")).toBeVisible();
+  await expect(page.getByText("Looks good. No changes needed.")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Replace" })).toHaveClass(
+    /default/,
+  );
+  await expect(page.getByRole("button", { name: "Copy" })).not.toHaveClass(
+    /default/,
+  );
+  await page.getByRole("button", { name: "Replace" }).click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "replace",
+    value: "",
+  });
+
+  // Light: quiet label, normal Retry and Replace default.
+  await emit(page, { ...ready, revision: 3, change: "light" });
+  await expect(page.getByText("Light edit")).toBeVisible();
+  await expect(page.getByText("Looks good. No changes needed.")).toHaveCount(0);
+  await expect(page.getByText("Looks good. Evidence attached.")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Replace" })).toHaveClass(
+    /default/,
+  );
+
+  // Full: no change label.
+  await emit(page, { ...ready, revision: 4, change: "full" });
+  await expect(page.getByText("Light edit")).toHaveCount(0);
+  await expect(page.getByText("Looks good. No changes needed.")).toHaveCount(0);
+  await expect(page.getByText("Looks good. Evidence attached.")).toHaveCount(0);
+});
+
+test("assumptions list rejects and restores items with accessible names", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+  await emit(page, {
+    ...ready,
+    assumptions: [
+      "The existing database schema stays unchanged",
+      "A very long assumption text that should truncate cleanly on one line without pushing its remove button outside the popup area",
+    ],
+    rejected: ["Skip integration tests"],
+  });
+
+  await expect(
+    page.getByText("Assumed: The existing database schema stays unchanged"),
+  ).toBeVisible();
+  const removeBtn = page.getByRole("button", {
+    name: "Remove assumption: The existing database schema stays unchanged",
+  });
+  await removeBtn.click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "reject",
+    value: "The existing database schema stays unchanged",
+  });
+
+  const restoreBtn = page.getByRole("button", {
+    name: "Restore assumption: Skip integration tests",
+  });
+  await expect(restoreBtn).toBeVisible();
+  await restoreBtn.click();
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "unreject",
+    value: "Skip integration tests",
+  });
+
+  // Verify the long assumption stays inside the popup without clipping its button.
+  const overflow = await page
+    .locator(".assumptions .assumption")
+    .evaluateAll((els) =>
+      els.some((el) => el.scrollWidth > el.clientWidth + 1),
+    );
+  expect(overflow).toBe(false);
+});
+
+test("project switcher hides when empty and switches projects by keyboard", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 438, height: 380 });
+  await page.goto("/?popup");
+  await expect(page.locator("textarea")).toBeVisible();
+
+  // Hidden when no projects exist.
+  await expect(page.getByRole("button", { name: /^Project:/ })).toHaveCount(0);
+
+  // Visible when projects exist.
+  await emit(page, {
+    ...ready,
+    projects: [
+      { id: "p1", name: "Spellcraft" },
+      { id: "p2", name: "Docs site" },
+    ],
+    project: "p1",
+  });
+  const trigger = page.getByRole("button", { name: "Project: Spellcraft" });
+  await expect(trigger).toBeVisible();
+  await trigger.click();
+  const menu = page.getByRole("menu", { name: "Project" });
+  await expect(
+    menu.getByRole("menuitemradio", { name: "Spellcraft" }),
+  ).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  expect((await acts(page)).map((a: any) => a.action)).not.toContain("dismiss");
+
+  await trigger.click();
+  await page.keyboard.press("End");
+  await expect(
+    menu.getByRole("menuitemradio", { name: "Docs site" }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "project",
+    value: "p2",
+  });
+
+  await emit(page, {
+    ...ready,
+    revision: 2,
+    projects: [
+      { id: "p1", name: "Spellcraft" },
+      { id: "p2", name: "Docs site" },
+    ],
+    project: "p2",
+  });
+  await page.getByRole("button", { name: "Project: Docs site" }).click();
+  await page.keyboard.press("Home");
+  await expect(
+    menu.getByRole("menuitemradio", { name: "No project" }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect((await acts(page)).at(-1)).toEqual({
+    id: 1,
+    action: "project",
+    value: "",
+  });
+});
+
+test("Settings manages provider privacy, projects, and 90-day review suggestion", async ({
+  page,
+}, info) => {
+  await page.goto("/");
+  await page.getByText("Add API key").click();
+  await page.getByText("Finish setup").click();
+  const configs = () => page.evaluate(() => (window as any).configs);
+
+  // Provider privacy select.
+  const privacy = page.getByLabel("Provider privacy");
+  await expect(privacy).toHaveValue("no_collection");
+  await expect(
+    page.getByText(
+      "Only uses OpenRouter providers that do not collect your prompts.",
+    ),
+  ).toBeVisible();
+  await privacy.selectOption("zero_retention");
+  await expect(privacy).toHaveValue("zero_retention");
+  await expect(
+    page.getByText("Only uses OpenRouter providers with zero data retention."),
+  ).toBeVisible();
+  expect((await configs()).at(-1)).toEqual({
+    action: "data_policy",
+    value: "zero_retention",
+  });
+
+  // Add a project, edit notes, save, and select it as active.
+  await page.getByLabel("New project name").fill("Spellcraft");
+  await page.getByRole("button", { name: "Add project" }).click();
+  expect((await configs()).at(-1)).toEqual({
+    action: "project.add",
+    value: "Spellcraft",
+  });
+  await expect(page.getByText("Reviewed today")).toBeVisible();
+
+  // Duplicate name returns an error in the footer.
+  await page.getByLabel("New project name").fill("spellcraft");
+  await page.getByRole("button", { name: "Add project" }).click();
+  await expect(page.getByRole("alert")).toContainText("already exists");
+
+  const notes = page.getByLabel("Notes for Spellcraft");
+  await notes.fill("Rust core and React UI.");
+  await expect(page.getByText("23/600")).toBeVisible();
+  await page.getByRole("button", { name: "Save Spellcraft" }).click();
+  expect((await configs()).at(-1).action).toBe("project.save");
+  expect(JSON.parse((await configs()).at(-1).value)).toEqual({
+    id: "p1",
+    name: "Spellcraft",
+    notes: "Rust core and React UI.",
+  });
+
+  await page.getByLabel("Active project").selectOption("p1");
+  expect((await configs()).at(-1)).toEqual({
+    action: "project.use",
+    value: "p1",
+  });
+
+  // Simulate a stale project reviewed 95 days ago.
+  await page.evaluate(() => {
+    const w = window as any;
+    const invoke = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      const out = await invoke(cmd, args);
+      if (cmd === "settings") {
+        return {
+          ...out,
+          projects: out.projects.map((p: any) =>
+            p.id === "p1" ? { ...p, reviewed: out.today - 95 } : p,
+          ),
+        };
+      }
+      return out;
+    };
+    w.refresh({ payload: null });
+  });
+  await expect(
+    page.getByText("Reviewed 95 days ago · Review suggested"),
+  ).toBeVisible();
+  await page.screenshot({
+    path: info.outputPath("settings-projects.png"),
+    fullPage: true,
+  });
+
+  // Marking reviewed updates reviewed to today.
+  await page.getByRole("button", { name: "Mark Spellcraft reviewed" }).click();
+  expect((await configs()).at(-1)).toEqual({
+    action: "project.reviewed",
+    value: "p1",
+  });
+  await expect(page.getByText("Reviewed today")).toBeVisible();
+  await expect(page.getByText("Review suggested")).toHaveCount(0);
+
+  // Removing the active project clears selection.
+  await page.getByRole("button", { name: "Remove Spellcraft" }).click();
+  expect((await configs()).at(-1)).toEqual({
+    action: "project.remove",
+    value: "p1",
+  });
+  await expect(page.getByLabel("Active project")).toHaveCount(0);
+});
+
+for (const platform of ["mac", "windows"]) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test(`${platform} ${colorScheme} crowded popup keeps actions reachable`, async ({
+      page,
+    }, info) => {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width: 438, height: 380 });
+      await page.goto("/?popup&" + platform);
+      await expect(page.locator("textarea")).toBeVisible();
+      await emit(page, {
+        ...ready,
+        change: "light",
+        projects: [
+          { id: "p1", name: "Spellcraft Desktop" },
+          { id: "p2", name: "Docs" },
+        ],
+        project: "p1",
+        text: "Fix the authentication race condition when refreshing expired tokens. Check src-tauri/src/openrouter.rs and core/src/prompt.rs before changing code, and add a focused regression test covering concurrent requests. Make sure errors stay readable and avoid logging credentials or prompt text.",
+        clarifications: [
+          { label: "Scope", answer: "auth only" },
+          {
+            label: "Error message",
+            answer:
+              "TokenError: expired\n  at refresh.rs:42\n  at client.rs:108",
+            evidence: true,
+          },
+        ],
+        gaps: [
+          { label: "Target", options: ["macOS", "Windows", "both"] },
+          { label: "Failing test", options: [], evidence: true },
+        ],
+        assumptions: ["Keep the existing retry backoff schedule"],
+        rejected: ["Rewrite the HTTP client"],
+        warnings: [{ kind: "dropped_anchor", anchor: "auth.ts" }],
+      });
+
+      await page.getByRole("button", { name: "Paste Failing test" }).click();
+      await expect(page.getByLabel("Evidence for Failing test")).toBeVisible();
+
+      for (const name of ["Copy", "Replace", "Retry"]) {
+        await expect(
+          page.getByRole("button", { name, exact: true }),
+        ).toBeInViewport({
+          ratio: 1,
+        });
+      }
+      const overflow = await page
+        .locator("main, .controls, footer")
+        .evaluateAll((els) =>
+          els
+            .filter((el) => el.scrollWidth > el.clientWidth + 1)
+            .map((el) => el.className),
+        );
+      expect(overflow).toEqual([]);
+      const extras = (await page.locator(".extras").boundingBox())!;
+      const footer = (await page.locator("footer").boundingBox())!;
+      expect(extras.y + extras.height).toBeLessThanOrEqual(footer.y + 0.5);
+      await page.screenshot({
+        path: info.outputPath(`${platform}-${colorScheme}-crowded-new.png`),
+      });
+    });
+  }
+}

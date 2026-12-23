@@ -2,5 +2,6 @@
 
 /**
  * An open question the model raised, with suggested answers.
+ * When `evidence` is true, `options` is empty.
  */
-export type Gap = { label: string, options: Array<string>, };
+export type Gap = { label: string, options: Array<string>, evidence: boolean, };

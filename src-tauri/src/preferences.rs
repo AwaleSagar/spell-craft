@@ -9,7 +9,7 @@
 use crate::locks::Lock;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use spellcraft_core::prompt::{self, Mode, Profile};
+use spellcraft_core::prompt::{self, DataPolicy, Mode, Profile};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -25,6 +25,30 @@ use ts_rs::TS;
 /// Version 1 added this field and dropped `connected`, which is now read from
 /// the keychain. Files without a version are version 0.
 pub const VERSION: u32 = 1;
+
+/// Maximum number of saved projects.
+pub const MAX_PROJECTS: usize = 20;
+/// Maximum character length of a project name.
+pub const PROJECT_NAME_LIMIT: usize = 40;
+
+/// Days since 1970-01-01 UTC.
+pub fn today_utc() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as u32)
+}
+
+/// A named project whose notes apply only when it is selected.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, TS)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub notes: String,
+    /// Days since 1970-01-01 UTC when these notes were last reviewed.
+    #[serde(default)]
+    pub reviewed: u32,
+}
 
 /// Key under which a destination override is stored in `Prefs::overrides`.
 /// Uses `"{bundle}@{host}"` when a site host is known, otherwise `bundle`.
@@ -99,6 +123,15 @@ pub struct Prefs {
     /// Destinations the user chose for apps, by bundle id.
     #[serde(deserialize_with = "lenient")]
     pub overrides: BTreeMap<String, Override>,
+    /// Named project notes; at most one is active at a time.
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    /// Id of the active project; empty (or unknown) means none.
+    #[serde(default)]
+    pub active_project: String,
+    /// OpenRouter provider data handling requirement.
+    #[serde(default)]
+    pub data_policy: DataPolicy,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -116,6 +149,9 @@ impl Default for Prefs {
             notes: BTreeMap::new(),
             modes: BTreeMap::new(),
             overrides: BTreeMap::new(),
+            projects: Vec::new(),
+            active_project: String::new(),
+            data_policy: DataPolicy::NoCollection,
         }
     }
 }
@@ -142,14 +178,87 @@ impl Prefs {
             .copied()
             .unwrap_or_else(|| Mode::default_for(profile))
     }
-    /// The global notes and this destination's notes, trimmed, non-empty ones joined.
+    /// The active project if its id exists; an unknown id counts as none.
+    pub fn active_project_entry(&self) -> Option<&Project> {
+        if self.active_project.is_empty() {
+            return None;
+        }
+        self.projects.iter().find(|p| p.id == self.active_project)
+    }
+    /// The active project id, or empty when none is selected or the saved id is unknown.
+    pub fn active_project_id(&self) -> &str {
+        self.active_project_entry().map_or("", |p| p.id.as_str())
+    }
+    /// Global notes, active project notes, and this destination's notes, trimmed and joined.
     pub fn spellbook_for(&self, profile: Profile) -> String {
+        let project = self.active_project_entry().map_or("", |p| p.notes.trim());
         let note = self.notes.get(&profile).map_or("", |n| n.trim());
-        [self.spellbook.trim(), note]
+        [self.spellbook.trim(), project, note]
             .into_iter()
             .filter(|n| !n.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+    pub fn add_project(&mut self, name: &str, today: u32) -> Result<(), String> {
+        if self.projects.len() >= MAX_PROJECTS {
+            return Err("You can save up to 20 projects.".into());
+        }
+        let name = check_project_name(name)?;
+        check_project_unique(&self.projects, &name, None)?;
+        let id = new_project_id(&self.projects);
+        self.projects.push(Project {
+            id,
+            name,
+            notes: String::new(),
+            reviewed: today,
+        });
+        Ok(())
+    }
+    pub fn save_project(
+        &mut self,
+        id: &str,
+        name: &str,
+        notes: String,
+        today: u32,
+    ) -> Result<(), String> {
+        let id = id.trim();
+        let name = check_project_name(name)?;
+        check_note(&notes)?;
+        check_project_unique(&self.projects, &name, Some(id))?;
+        let Some(project) = self.projects.iter_mut().find(|p| p.id == id) else {
+            return Err("Project not found.".into());
+        };
+        project.name = name;
+        project.notes = notes;
+        project.reviewed = today;
+        Ok(())
+    }
+    pub fn mark_project_reviewed(&mut self, id: &str, today: u32) -> Result<(), String> {
+        let id = id.trim();
+        let Some(project) = self.projects.iter_mut().find(|p| p.id == id) else {
+            return Err("Project not found.".into());
+        };
+        project.reviewed = today;
+        Ok(())
+    }
+    pub fn remove_project(&mut self, id: &str) {
+        let id = id.trim();
+        self.projects.retain(|p| p.id != id);
+        if self.active_project == id {
+            self.active_project.clear();
+        }
+    }
+    pub fn use_project(&mut self, id: &str) -> Result<(), String> {
+        let id = id.trim();
+        if id.is_empty() {
+            self.active_project.clear();
+            return Ok(());
+        }
+        if !self.projects.iter().any(|p| p.id == id) {
+            return Err("Project not found.".into());
+        }
+        self.active_project = id.to_owned();
+        Ok(())
     }
     fn migrated(mut self) -> Self {
         if self.version > VERSION {
@@ -168,6 +277,43 @@ pub fn check_note(value: &str) -> Result<(), String> {
         return Err("Keep notes under 600 characters.".into());
     }
     Ok(())
+}
+
+pub fn check_project_name(value: &str) -> Result<String, String> {
+    let name = value.trim();
+    let len = name.chars().count();
+    if len == 0 || len > PROJECT_NAME_LIMIT {
+        return Err("Project names must be 1 to 40 characters.".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn check_project_unique(
+    projects: &[Project],
+    name: &str,
+    ignore_id: Option<&str>,
+) -> Result<(), String> {
+    let wanted = name.to_lowercase();
+    let exists = projects
+        .iter()
+        .any(|p| ignore_id != Some(p.id.as_str()) && p.name.to_lowercase() == wanted);
+    if exists {
+        return Err("A project with that name already exists.".into());
+    }
+    Ok(())
+}
+
+fn new_project_id(existing: &[Project]) -> String {
+    let mut stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    loop {
+        let candidate = format!("p-{stamp:x}");
+        if !existing.iter().any(|p| p.id == candidate) {
+            return candidate;
+        }
+        stamp = stamp.wrapping_add(1);
+    }
 }
 
 pub fn check_model(value: &str) -> Result<(), String> {
@@ -360,6 +506,9 @@ mod tests {
             "notes",
             "modes",
             "overrides",
+            "projects",
+            "active_project",
+            "data_policy",
         ];
         assert_eq!(p.as_object().unwrap().len(), keys.len());
         for k in keys {
@@ -368,6 +517,9 @@ mod tests {
         assert_eq!(p["version"], VERSION);
         assert_eq!(p["gaps"], true);
         assert_eq!(p["credits"], false);
+        assert_eq!(p["projects"], serde_json::json!([]));
+        assert_eq!(p["active_project"], "");
+        assert_eq!(p["data_policy"], "no_collection");
     }
 
     #[test]
@@ -386,6 +538,9 @@ mod tests {
                 && p.notes.is_empty()
                 && p.modes.is_empty()
                 && p.overrides.is_empty()
+                && p.projects.is_empty()
+                && p.active_project.is_empty()
+                && p.data_policy == DataPolicy::NoCollection
         );
         let p = p.migrated();
         assert_eq!(p.version, VERSION);
@@ -526,6 +681,72 @@ mod tests {
         assert_eq!(p.spellbook_for(Profile::Human), "Sign as Sam.");
         assert!(check_note(&"é".repeat(600)).is_ok());
         assert!(check_note(&"é".repeat(601)).is_err());
+    }
+
+    #[test]
+    fn projects_enforce_limits_join_notes_and_handle_unknown_active() {
+        let mut p = Prefs {
+            spellbook: "Global note.".into(),
+            active_project: "missing".into(),
+            ..Default::default()
+        };
+        p.notes.insert(Profile::Coding, "Coding note.".into());
+        assert_eq!(p.active_project_id(), "");
+        assert_eq!(
+            p.spellbook_for(Profile::Coding),
+            "Global note.\nCoding note."
+        );
+
+        p.add_project(" Alpha ", 20_000).unwrap();
+        let id = p.projects[0].id.clone();
+        assert_eq!(p.projects[0].name, "Alpha");
+        assert_eq!(p.projects[0].reviewed, 20_000);
+        assert!(p.add_project("alpha", 20_001).is_err());
+        assert!(p.add_project("   ", 20_001).is_err());
+        assert!(p.add_project(&"é".repeat(41), 20_001).is_err());
+        assert!(p.add_project(&"é".repeat(40), 20_001).is_ok());
+
+        p.save_project(&id, "Alpha 2", "Project note.".into(), 20_010)
+            .unwrap();
+        assert_eq!(p.projects[0].name, "Alpha 2");
+        assert_eq!(p.projects[0].reviewed, 20_010);
+        assert!(p
+            .save_project(&id, "Alpha 2", "x".repeat(601), 20_011)
+            .is_err());
+        assert!(p
+            .save_project("missing", "Other", "".into(), 20_011)
+            .is_err());
+
+        assert!(p.use_project("missing").is_err());
+        p.use_project(&id).unwrap();
+        assert_eq!(p.active_project_id(), id);
+        assert_eq!(
+            p.spellbook_for(Profile::Coding),
+            "Global note.\nProject note.\nCoding note."
+        );
+
+        p.mark_project_reviewed(&id, 20_099).unwrap();
+        assert_eq!(p.projects[0].reviewed, 20_099);
+        assert!(p.mark_project_reviewed("missing", 20_099).is_err());
+
+        p.remove_project(&id);
+        assert!(p.active_project.is_empty());
+        assert_eq!(p.projects.len(), 1);
+
+        // Max 20 projects.
+        for i in 1..MAX_PROJECTS {
+            p.add_project(&format!("P{i}"), 20_000).unwrap();
+        }
+        assert_eq!(p.projects.len(), MAX_PROJECTS);
+        assert!(p.add_project("Overflow", 20_000).is_err());
+
+        // Data policy round-trips in snake_case.
+        p.data_policy = DataPolicy::ZeroRetention;
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["data_policy"], "zero_retention");
+        let back: Prefs = serde_json::from_value(json).unwrap();
+        assert_eq!(back.data_policy, DataPolicy::ZeroRetention);
+        assert_eq!(back.projects.len(), MAX_PROJECTS);
     }
 
     #[test]

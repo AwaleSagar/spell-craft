@@ -65,6 +65,16 @@ pub struct Summary {
     pub downstream_losses: usize,
     /// Position-debiased downstream win rate in [0.0, 1.0].
     pub downstream_win_rate: Option<f64>,
+    /// Count of cases where `expect.change` was `unchanged` and output was `light` or `full`.
+    pub needless_rewrites: usize,
+    /// Count of cases where `expect.change` was `full` and output was `unchanged`.
+    pub missed_rewrites: usize,
+    /// Sum of rewrite character counts across evaluated cases (excluding gaps/attachments).
+    pub total_output_chars: usize,
+    /// Mean rewrite character count across evaluated cases.
+    pub mean_output_chars: Option<f64>,
+    /// Median rewrite character count across evaluated cases.
+    pub median_output_chars: Option<u64>,
     pub errors: usize,
     pub unjudged: usize,
     pub skipped: usize,
@@ -160,6 +170,15 @@ pub fn summarize(results: &[CaseResult]) -> Summary {
                 }
             }
         }
+        if r.status != Status::Error {
+            if r.needless_rewrite {
+                s.needless_rewrites += 1;
+            }
+            if r.missed_rewrite {
+                s.missed_rewrites += 1;
+            }
+            s.total_output_chars += r.output_chars;
+        }
         s.rewrite_cost += r.rewrite_cost.unwrap_or(0.0);
         s.judge_cost += r.judge_cost.unwrap_or(0.0);
     }
@@ -169,12 +188,15 @@ pub fn summarize(results: &[CaseResult]) -> Summary {
     s.turn2_pass_rate = (s.turn2_total > 0).then(|| s.turn2_passed as f64 / s.turn2_total as f64);
     s.downstream_win_rate =
         (s.downstream_evaluated > 0).then(|| downstream_score_sum / s.downstream_evaluated as f64);
+    s.mean_output_chars =
+        (evaluated_rewrites > 0).then(|| s.total_output_chars as f64 / evaluated_rewrites as f64);
     s.cost = s.rewrite_cost + s.judge_cost + s.extra_cost;
     let ok = || {
         results
             .iter()
             .filter(|r| matches!(r.status, Status::Ok | Status::Unjudged))
     };
+    s.median_output_chars = median(ok().map(|r| r.output_chars as u64).collect());
     s.median_latency_ms = median(ok().filter_map(|r| r.latency_ms).collect());
     s.median_first_token_ms = median(ok().filter_map(|r| r.first_token_ms).collect());
     s
@@ -250,6 +272,17 @@ pub fn markdown(run: &Run) -> String {
         s.check_failures,
         s.verify_violations,
         verify_rate
+    );
+    let mean_len = s
+        .mean_output_chars
+        .map_or("–".into(), |m| format!("{m:.0} chars"));
+    let med_len = s
+        .median_output_chars
+        .map_or("–".into(), |m| format!("{m} chars"));
+    let _ = writeln!(
+        o,
+        "Output length: mean {mean_len} · median {med_len} · total {} chars · {} needless rewrites · {} missed rewrites\n",
+        s.total_output_chars, s.needless_rewrites, s.missed_rewrites
     );
     if run.trials > 1 || s.flaky_cases > 0 {
         let mean = s.mean_score.map_or("–".into(), |m| format!("{m:.2}/2.00"));
@@ -718,5 +751,57 @@ mod tests {
                 .score,
             Some(2)
         );
+    }
+
+    #[test]
+    fn summarizes_right_size_counts_and_output_length() {
+        let mut a = res("a", Profile::Coding, Mode::Polish, Status::Ok, Some(1), &[]);
+        a.needless_rewrite = true;
+        a.output_chars = 120;
+        let mut b = res(
+            "b",
+            Profile::Coding,
+            Mode::Clarify,
+            Status::Ok,
+            Some(1),
+            &[],
+        );
+        b.missed_rewrite = true;
+        b.output_chars = 20;
+        let mut c = res(
+            "c",
+            Profile::Chat,
+            Mode::Clarify,
+            Status::Unjudged,
+            None,
+            &[],
+        );
+        c.output_chars = 40;
+        let mut err = res(
+            "err",
+            Profile::Chat,
+            Mode::Clarify,
+            Status::Error,
+            Some(0),
+            &[],
+        );
+        err.needless_rewrite = true;
+        err.output_chars = 999;
+
+        let s = summarize(&[a.clone(), b.clone(), c.clone(), err.clone()]);
+        assert_eq!(s.needless_rewrites, 1);
+        assert_eq!(s.missed_rewrites, 1);
+        assert_eq!(s.total_output_chars, 180);
+        assert_eq!(s.mean_output_chars, Some(60.0));
+        assert_eq!(s.median_output_chars, Some(40));
+
+        let md = markdown(&Run {
+            summary: s,
+            results: vec![a, b, c, err],
+            ..Default::default()
+        });
+        assert!(md.contains(
+            "Output length: mean 60 chars · median 40 chars · total 180 chars · 1 needless rewrites · 1 missed rewrites"
+        ));
     }
 }

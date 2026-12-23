@@ -85,7 +85,13 @@ pub fn user_message(case: &Case, rewrite: &str, gaps: &[Gap]) -> String {
     let answers: Vec<String> = case
         .clarifications
         .iter()
-        .map(|c| format!("- {}: {}", c.label.trim(), c.answer.trim()))
+        .map(|c| {
+            if c.evidence {
+                format!("- {} (evidence): {}", c.label.trim(), c.answer.trim())
+            } else {
+                format!("- {}: {}", c.label.trim(), c.answer.trim())
+            }
+        })
         .collect();
     if !answers.is_empty() {
         s += &format!(
@@ -105,6 +111,22 @@ pub fn user_message(case: &Case, rewrite: &str, gaps: &[Gap]) -> String {
             .push("No open questions are expected: the input is specific enough.".to_owned()),
         None => (),
     }
+    match case.expect.evidence {
+        Some(true) => expected
+            .push("An evidence paste request (Paste | ...) is expected for this input.".to_owned()),
+        Some(false) => expected.push("No evidence paste request is expected.".to_owned()),
+        None => (),
+    }
+    if let Some(ch) = case.expect.change {
+        let desc = match ch {
+            spellcraft_core::change::Change::Unchanged => {
+                "The rewrite is expected to stay unchanged from the input."
+            }
+            spellcraft_core::change::Change::Light => "Only a light edit is expected.",
+            spellcraft_core::change::Change::Full => "A full rewrite is expected.",
+        };
+        expected.push(desc.to_owned());
+    }
     if let Some(lang) = &case.expect.language {
         expected.push(format!("The rewrite should be in {lang}."));
     }
@@ -118,7 +140,13 @@ pub fn user_message(case: &Case, rewrite: &str, gaps: &[Gap]) -> String {
         "(none)".to_owned()
     } else {
         gaps.iter()
-            .map(|g| format!("{} | {}", g.label, g.options.join(" | ")))
+            .map(|g| {
+                if g.evidence {
+                    format!("Paste | {}", g.label)
+                } else {
+                    format!("{} | {}", g.label, g.options.join(" | "))
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -324,6 +352,7 @@ mod tests {
         let gaps = [Gap {
             label: "Provider".into(),
             options: vec!["Google".into(), "GitHub".into()],
+            evidence: false,
         }];
         let p = payload("judge/model-x", &c, "Add login.", &gaps);
         assert_eq!(p["stream"], false);
@@ -356,6 +385,23 @@ mod tests {
                 && user.contains("(none)")
         );
         assert!(!user.contains("<expected>") && !user.contains("<user_notes>"));
+    }
+
+    #[test]
+    fn judge_prompt_renders_evidence_gaps_answers_and_change() {
+        let c = case(
+            r#"{"id":"ev","text":"checkout crashes","profile":"coding","mode":"clarify","clarifications":[{"label":"Old log","answer":"500 error","evidence":true}],"expect":{"evidence":true,"change":"full"}}"#,
+        );
+        let gaps = [Gap {
+            label: "Stack trace".into(),
+            options: vec![],
+            evidence: true,
+        }];
+        let user = user_message(&c, "Investigate the crash.", &gaps);
+        assert!(user.contains("- Old log (evidence): 500 error"));
+        assert!(user.contains("Paste | Stack trace"));
+        assert!(user.contains("evidence paste request"));
+        assert!(user.contains("full rewrite is expected"));
     }
 
     #[test]

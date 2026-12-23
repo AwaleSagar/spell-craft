@@ -524,6 +524,7 @@ mod tests {
         let gap = vec![Gap {
             label: "Tone".into(),
             options: vec!["formal".into(), "casual".into()],
+            evidence: false,
         }];
         let human_req = Request {
             profile: Profile::Human,

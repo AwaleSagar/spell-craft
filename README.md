@@ -94,9 +94,13 @@ The popup also opens if Spellcraft couldn't confirm that the text was replaced. 
 | Spec    | Turns it into a short brief: goal, context, constraints, done when, out of scope |
 | Shorten | Tightens it                                                                      |
 
-**Clarifying questions.** When a missing detail would change the result, suggested answers appear under the rewrite (for example _Audience: customers_). Choose a suggestion or type your own with **Other…**. For multiple questions, select the answers you want and click **Apply** to send them together. Remove an applied answer with × to rewrite without it. You can turn this off in Settings.
+**Clarifying questions and evidence.** When a missing detail would change the result, suggested answers appear under the rewrite (for example _Audience: customers_). Choose a suggestion or type your own with **Other…**. For multiple questions, select the answers you want and click **Apply** to send them together. Remove an applied answer with × to rewrite without it. For Coding prompts in Clarify or Spec mode (when questions are on and not using Replace Instantly), Spellcraft can also ask for missing evidence such as an error log or failing test output. Click **Paste…**, paste the text into the multi-line field (Enter adds a line, <kbd>Cmd+Return</kbd> or <kbd>Ctrl+Enter</kbd> attaches, <kbd>Esc</kbd> closes the field), and click **Attach**. Evidence is attached word for word below the rewrite when you Copy or Replace, and recognized credentials in it stay masked. You can turn clarifying questions off in Settings.
 
-**Spellbook.** Short notes about you (up to 600 characters each), either for everything or for one destination, for example "I write Rust" for Coding. Spellcraft adds them only where they apply.
+**Leaving good drafts alone.** In Clarify for AI destinations and in Polish everywhere, Spellcraft checks how much change a draft needs. If it is already clear and complete, Spellcraft keeps it as written and shows **Looks good. No changes needed.** with **Copy** and **Rewrite anyway** (which requests a fresh rewrite). Small wording edits show a quiet **Light edit** label. In Replace Instantly, an unchanged draft leaves your selection and clipboard untouched.
+
+**Assumptions.** When a rewrite relies on an interpretation you left open, Spellcraft lists it under the rewrite as **Assumed: …**. Remove an assumption to rewrite without it and leave that point open. Removed assumptions can be restored.
+
+**Spellbook and project notes.** Short notes about you (up to 600 characters each), either for everything or for one destination, for example "I write Rust" for Coding. You can also save up to 20 named projects under **Projects** in Settings, switch between them from the popup when at least one exists, and see when a project note was last reviewed (with a reminder after 90 days). Spellcraft adds global, project and destination notes only where they apply.
 
 **Show changes.** Click a highlighted change to revert it. Click it again to restore it. Copy and Replace use the edits you kept.
 
@@ -112,11 +116,14 @@ Open **Settings…** from the menu bar or tray to:
 - Turn on the **Floating Enhance button**, which appears next to selected text (macOS only)
 - Show your remaining OpenRouter credits (off by default)
 - Review or forget per-app destinations under **App destinations**
+- Manage saved **Projects** in the **Spellbook** section
+- Choose a **Provider privacy** setting for OpenRouter routing (defaults to denying data collection; can require zero data retention or allow any provider)
 
 ## Privacy
 
 - A rewrite sends the draft, instructions, relevant Spellbook notes and clarifying answers to OpenRouter. Changing modes or destinations and applying answers can start another paid request. **Retry** and **Fix** can also send the previous attempt. Selecting text alone sends nothing.
-- Spellcraft masks recognized credentials before sending a draft. Copy and Replace restore matching placeholders locally. A warning appears if a placeholder is missing. Detection can miss secrets, so remove sensitive material before rewriting and check the result before sharing it.
+- Spellcraft masks recognized credentials before sending a draft or pasted evidence. For your draft, Copy and Replace restore matching placeholders locally. For pasted evidence, credentials stay masked in what is sent, shown, copied and pasted. A warning appears if a draft placeholder is missing. Detection can miss secrets, so remove sensitive material before rewriting and check the result before sharing it.
+- **Provider privacy** defaults to denying provider data collection via OpenRouter. You can switch to zero data retention or allow any provider in Settings. If no provider for the selected model meets your setting, Spellcraft shows an error and never falls back to a looser policy.
 - The app name and web address are used on your device to pick a destination. They are never sent.
 - Your key stays in the macOS Keychain or Windows Credential Manager.
 - There's no prompt history, account or analytics. A local log records errors, never your text or key:

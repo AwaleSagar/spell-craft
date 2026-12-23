@@ -49,6 +49,8 @@ fn stream_failure(e: StreamError) -> &'static str {
 }
 const NO_TEXT: &str = "The model returned no text. Try again or change models.";
 const OFFLINE: &str = "Cannot reach OpenRouter. Check your internet connection.";
+const NO_PROVIDER_FOR_POLICY: &str =
+    "No provider for this model meets your privacy setting. Change it under Provider privacy in Settings.";
 
 pub struct OpenRouter {
     client: Option<reqwest::Client>,
@@ -221,6 +223,10 @@ where
                     .await;
                 }
             }
+            SendOutcome::HttpStatus(404) if current_payload.get("provider").is_some() => {
+                log::warn!("OpenRouter answered 404 for the current provider privacy policy");
+                return Err(NO_PROVIDER_FOR_POLICY);
+            }
             SendOutcome::HttpStatus(status) => {
                 log::warn!("OpenRouter answered {status}");
                 return Err(failure(status));
@@ -258,14 +264,14 @@ fn reveal(raw: &str, shown: &mut String) -> bool {
     true
 }
 
-/// The finished rewrite and the model's open questions, kept apart.
+/// The finished rewrite, open questions, and assumptions, kept apart.
 fn complete(mut stream: Stream, done: bool) -> Outcome {
     stream.finish(done).map_err(stream_failure)?;
-    let (text, gaps) = prompt::split_gaps(&stream.text);
-    if text.is_empty() {
+    let reply = prompt::split_reply(&stream.text);
+    if reply.text.is_empty() {
         return Err(NO_TEXT);
     }
-    Ok((text, gaps))
+    Ok(reply)
 }
 
 /// Whose balance `Credits.remaining` is.
@@ -400,10 +406,10 @@ mod tests {
             }
             // Updates fire only on change.
             assert!(updates.windows(2).all(|w| w[0] != w[1]));
-            let (text, gaps) = complete(s, true).unwrap();
-            assert_eq!(text, "Write an announcement.");
-            assert_eq!(gaps.len(), 1);
-            assert_eq!(gaps[0].label, "Channel");
+            let reply = complete(s, true).unwrap();
+            assert_eq!(reply.text, "Write an announcement.");
+            assert_eq!(reply.gaps.len(), 1);
+            assert_eq!(reply.gaps[0].label, "Channel");
         }
     }
 
@@ -444,8 +450,8 @@ mod tests {
                 "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
             ]))),
         ]);
-        let primary = json!({"model":"a/b","reasoning":{"effort":"none"}});
-        let fallback = json!({"model":"a/b"});
+        let primary = json!({"model":"a/b","reasoning":{"effort":"none"},"provider":{"data_collection":"deny"}});
+        let fallback = json!({"model":"a/b","provider":{"data_collection":"deny"}});
         let outcome = tauri::async_runtime::block_on(enhance_with(
             move |body| {
                 sent_ref.lock().unwrap().push(body);
@@ -457,7 +463,14 @@ mod tests {
             Duration::ZERO,
             Box::new(|_, _| {}),
         ));
-        assert_eq!(outcome, Ok(("Polished.".into(), vec![])));
+        assert_eq!(
+            outcome,
+            Ok(prompt::Reply {
+                text: "Polished.".into(),
+                gaps: vec![],
+                assumptions: vec![],
+            })
+        );
         assert_eq!(*sent.lock().unwrap(), vec![primary, fallback]);
 
         // Without a reasoning fallback, HTTP 400 fails immediately without retrying.
@@ -501,7 +514,14 @@ mod tests {
                 Duration::ZERO,
                 Box::new(|_, _| {}),
             ));
-            assert_eq!(outcome, Ok(("Recovered.".into(), vec![])));
+            assert_eq!(
+                outcome,
+                Ok(prompt::Reply {
+                    text: "Recovered.".into(),
+                    gaps: vec![],
+                    assumptions: vec![],
+                })
+            );
             assert_eq!(*calls.lock().unwrap(), 2);
         }
 
@@ -569,9 +589,9 @@ mod tests {
                 events_ref.lock().unwrap().push((text.to_owned(), phase));
             }),
         ));
-        let (text, gaps) = outcome.unwrap();
-        assert_eq!(text, "Hello world.");
-        assert_eq!(gaps.len(), 1);
+        let reply = outcome.unwrap();
+        assert_eq!(reply.text, "Hello world.");
+        assert_eq!(reply.gaps.len(), 1);
         assert_eq!(
             *events.lock().unwrap(),
             vec![
@@ -581,5 +601,66 @@ mod tests {
                 ("Hello world.".into(), StreamPhase::Gaps),
             ]
         );
+    }
+
+    #[test]
+    fn http_404_with_restricted_policy_explains_without_falling_back() {
+        use std::sync::{Arc, Mutex};
+        for payload in [
+            json!({"model":"a/b","provider":{"data_collection":"deny"}}),
+            json!({"model":"a/b","provider":{"data_collection":"deny","zdr":true}}),
+        ] {
+            let calls = Arc::new(Mutex::new(0usize));
+            let calls_ref = calls.clone();
+            let outcome = tauri::async_runtime::block_on(enhance_with(
+                move |_| {
+                    *calls_ref.lock().unwrap() += 1;
+                    async { Ok(SendOutcome::HttpStatus(404)) }
+                },
+                payload,
+                None,
+                Duration::ZERO,
+                Box::new(|_, _| {}),
+            ));
+            assert_eq!(outcome, Err(NO_PROVIDER_FOR_POLICY));
+            assert_eq!(*calls.lock().unwrap(), 1);
+        }
+
+        // Unrestricted (`Any`, no `provider` key) keeps the generic 404 message.
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_ref = calls.clone();
+        let outcome = tauri::async_runtime::block_on(enhance_with(
+            move |_| {
+                *calls_ref.lock().unwrap() += 1;
+                async { Ok(SendOutcome::HttpStatus(404)) }
+            },
+            json!({"model":"a/b"}),
+            None,
+            Duration::ZERO,
+            Box::new(|_, _| {}),
+        ));
+        assert_eq!(outcome, Err(failure(404)));
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn paste_and_assumed_lines_stay_hidden_and_split_cleanly() {
+        let mut s = Stream::default();
+        let mut shown = String::new();
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Fix the crash.\\n<<<GAPS>>>\\nPaste | Error message\\nAssumed | Keep existing layout\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n";
+        assert!(s.feed(payload.as_bytes()).unwrap());
+        assert!(reveal(&s.text, &mut shown));
+        assert_eq!(shown, "Fix the crash.");
+        let reply = complete(s, true).unwrap();
+        assert_eq!(reply.text, "Fix the crash.");
+        assert_eq!(
+            reply.gaps,
+            vec![prompt::Gap {
+                label: "Error message".into(),
+                options: vec![],
+                evidence: true,
+            }]
+        );
+        assert_eq!(reply.assumptions, vec!["Keep existing layout"]);
     }
 }

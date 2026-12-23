@@ -40,7 +40,7 @@ OPENROUTER_API_KEY=sk-or-... npm run eval -- --baseline evals/baseline.json
 | `--baseline PATH` | none | Earlier results file to compare with |
 | `--trials N` | 1 | Repeat each rewrite and judgment 1–20 times to measure variation |
 | `--simulate-gaps` | off | For cases expecting questions, try the first suggested answer and check the next rewrite |
-| `--downstream ID` | none | Compare a model’s responses to the original and rewritten prompts. Each eligible case adds two model calls and two judgments in opposite orders |
+| `--downstream ID` | none | Compare a model’s responses to the original and rewritten prompts (with any evidence attached via `compose::attach`). Each eligible case adds two model calls and two judgments in opposite orders |
 | `--dry-run` | off | No network. Works without a key |
 
 `evals/results/` is git-ignored. Commit a baseline you want to keep, for example
@@ -54,8 +54,8 @@ For each case:
    the total latency, the upstream provider and `usage.cost`. The stream rules match the app:
    an error event, a finish reason other than `stop`, a missing end or empty text counts as a
    failed rewrite. A failed rewrite scores 0, as timeouts did in the earlier tests.
-2. Splits the output with `prompt::split_gaps`, as the popup does, into the rewrite and up to three gaps.
-3. Runs the case's model-free `expect` checks (below).
+2. Splits the output with `prompt::split_reply`, as the popup does, into the rewrite, up to three gaps (at most one `Paste` evidence request), and up to two assumptions.
+3. Runs the case's model-free `expect` checks (below), including `change::measure` for `expect.change` and `evidence` checks.
 4. Asks the judge to score the rewrite (not streamed, `temperature: 0`). The judge sees the
    destination, the mode rules, any Spellbook notes and clarifications, whether gaps were
    requested, the case's expectations and intent, the input, the rewrite and the gaps. It
@@ -64,8 +64,11 @@ For each case:
    can't be parsed, the case is marked `unjudged` and left out of the score.
 
 Then it writes the results JSON and prints a Markdown summary. The summary has the total
-score, tables by profile, mode and failure flag, the cost, the median latency and the cases
-to look at. With `--baseline` it also prints per-case and total deltas and lists the regressions.
+score, output length (mean, median and total rewrite characters, excluding gaps and attached
+evidence), needless rewrites (expected `unchanged`, got `light` or `full`), missed rewrites
+(expected `full`, got `unchanged`), tables by profile, mode and failure flag, the cost, the
+median latency and the cases to look at. With `--baseline` it also prints per-case and total
+deltas and lists the regressions.
 
 **Regression** means a case that was scored in both runs and either lost points or gained
 a failure flag. The summary also prints a prompt fingerprint, a hash of every selected
@@ -109,9 +112,13 @@ in the results JSON and rerun the cases with `--only`.
 ```
 
 - `profile` is one of `general`, `chat`, `coding`, `image` or `human`. `mode` is one of `polish`, `clarify`, `spec` or `shorten`. Both are parsed by the app's own enums.
-- `gaps` is the Clarifying questions setting. It defaults to `true`, like the app. The app asks for gaps only in Clarify and Spec, and never for the Human profile.
+- `clarifications` holds optional prior answers. Ordinary answers (`evidence: false`, the default) allow 1 to 200 characters. Evidence answers (`evidence: true`) allow 1 to 8,000 characters, with at most 2 evidence answers per case. Downstream comparison (`--downstream`) sends `compose::attach(rewrite, clarifications)`.
+- `spellbook` accepts up to three joined notes (global, project and destination, each up to 600 characters).
+- `gaps` is the Clarifying questions setting. It defaults to `true`, like the app. The app asks for gaps only in Clarify and Spec, and never for the Human profile. Evidence (`Paste | ...`) is asked for only when `profile` is `coding`, `mode` is `clarify` or `spec`, and `gaps` is `true`.
 - `expect` is optional:
   - `gaps`: true or false.
+  - `evidence`: true or false (checked without a model). `true` fails validation if the case cannot ask for evidence or if `gaps` is `false`.
+  - `change`: `unchanged`, `light` or `full`, measured by `change::measure` without a model. `unchanged` fails validation if `shorter` is `true` or if the profile and mode do not allow leaving the input unchanged (only `polish` everywhere and `clarify` for AI destinations allow it).
   - `keep`: substrings that must appear, case-insensitive.
   - `avoid`: whole words that must not appear, case-insensitive.
   - `shorter`: the output must have fewer characters than the input.
@@ -120,13 +127,13 @@ in the results JSON and rerun the cases with `--only`.
   Unknown fields are rejected, so a typo fails `cargo test`.
 - `note` is shown to the judge as the test intent, so it must not name models. A unit test checks this.
 
-The 51 cases are:
+The 55 cases in `evals/cases.jsonl` are:
 
 - the 16 inputs from the vague-prompt test (`vague-*`)
 - the 15 inputs from the [model comparison](../docs/model-outputs.md) (`cmp-*`, including the repeated note to Sam)
-- new cases:
-  - image prompts: specific, vague and Polish
-  - a long multi-part coding-agent request
+- 24 additional cases:
+  - image prompts: specific, vague, Polish, Spec and Shorten
+  - a long multi-part coding-agent request, plus Coding + Polish and Coding + Shorten
   - Spec mode for a coding agent and for a chat assistant
   - Shorten of a long pasted prompt and of an email
   - Polish of a Slack message to a person
@@ -140,12 +147,35 @@ The 51 cases are:
 The legacy cases run as `general` / `clarify`, which is the app's setting for typed input,
 so their scores stay comparable with the old reports.
 
+### Additional case sets
+
+- `evals/right-size.jsonl`: 60 labelled prompts balanced across `unchanged` (20), `light` (20) and `full` (20). They vary across destinations, lengths and languages, and include already-good prompts that look short or informal.
+- `evals/evidence.jsonl`: 20 Coding bug requests in Clarify or Spec mode: 12 that should ask for evidence (`evidence: true`) because only the user has the error log, output or example, and 8 that should not (`evidence: false`) because the artefact is already included or an agent can find it in the repository.
+
+Both files run through the existing `--cases` flag. **The labels in `right-size.jsonl` and `evidence.jsonl` are proposed and unreviewed, and no live baseline exists yet** for them or for the updated prompt.
+
+To check them offline:
+
+```sh
+cargo run --locked --manifest-path evals/Cargo.toml -- --dry-run --cases evals/right-size.jsonl
+cargo run --locked --manifest-path evals/Cargo.toml -- --dry-run --cases evals/evidence.jsonl
+```
+
+To record a live baseline once you are ready to spend OpenRouter credit:
+
+```sh
+OPENROUTER_API_KEY=sk-or-... npm run eval -- --cases evals/right-size.jsonl --out evals/results/right-size-baseline.json --budget 0.50
+OPENROUTER_API_KEY=sk-or-... npm run eval -- --cases evals/evidence.jsonl --out evals/results/evidence-baseline.json --budget 0.50
+```
+
+Then compare a later run with `--baseline evals/results/right-size-baseline.json` (or `evidence-baseline.json`).
+
 ## Cost
 
 The old 480-call vague-prompt test cost **$0.107** in total, about $0.0002 per call. Since
 then, the system prompt has grown to about 2,100 characters for Clarify with gaps.
 
-The dry run of all 51 cases reports these prompt sizes:
+The earlier dry run of the 51-case set reported these prompt sizes (before adding the 4 conflicting-pair cases and updating the prompt instructions):
 
 - rewrite prompts: 106,187 characters (≈35k tokens at 3 characters per token, the harness's conservative estimate)
 - judge prompts, before the rewrite is added: 172,794 characters (≈58k tokens)

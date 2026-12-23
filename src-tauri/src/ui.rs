@@ -116,6 +116,10 @@ pub fn finish_direct(app: &AppHandle, id: u32) {
             log::info!("Replaced the selection directly");
             hide_popup(app)
         }
+        Finish::Unchanged => {
+            log::info!("Direct replacement needed no changes");
+            hide_popup(app)
+        }
         Finish::Review { focus } => {
             log::info!("Direct replacement needs review");
             if let Some(w) = window(app, POPUP) {

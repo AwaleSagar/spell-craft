@@ -12,7 +12,11 @@ use crate::preferences::{override_key, Override, Preferences};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use spellcraft_core::{
-    prompt::{self, Clarification, Gap, Mode, Profile, RetryContext, RetryDirective},
+    change::{self, Change},
+    compose,
+    prompt::{
+        self, Clarification, DataPolicy, Gap, Mode, Profile, Reply, RetryContext, RetryDirective,
+    },
     redact::{self, SecretVault},
     sse::StreamPhase,
     verify::{self, Violation},
@@ -38,6 +42,13 @@ pub enum Phase {
     Streaming,
     Ready,
     Error,
+}
+
+/// Minimal project entry sent to the popup switcher; notes stay in Settings.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq, TS)]
+pub struct ProjectChoice {
+    pub id: String,
+    pub name: String,
 }
 
 /// What the popup shows. Published on every change, with a rising `revision`
@@ -70,6 +81,16 @@ pub struct View {
     pub masked_secrets: u32,
     // Current streaming phase while `phase == Phase::Streaming`; `Idle` otherwise.
     pub stream_phase: StreamPhase,
+    /// How much the rewrite changed the input; meaningful only when ready.
+    pub change: Change,
+    /// Assumptions the rewrite relies on; non-empty only when ready.
+    pub assumptions: Vec<String>,
+    /// Assumptions the user rejected for this session.
+    pub rejected: Vec<String>,
+    /// Saved projects available in the popup switcher.
+    pub projects: Vec<ProjectChoice>,
+    /// Active project id; empty means none.
+    pub project: String,
 }
 
 /// What the popup asks for.
@@ -84,9 +105,12 @@ pub enum Action {
     Repair,
     Mode(Mode),
     Profile(Profile),
+    Project(String),
     Clarify(Clarification),
     ClarifyBatch(Vec<Clarification>),
     Unclarify(String),
+    Reject(String),
+    Unreject(String),
     Copy(Option<String>),
     Replace(Option<String>),
     /// Replace without a writable target: edit the rewrite in the popup.
@@ -105,9 +129,12 @@ impl Action {
             "repair" => Action::Repair,
             "mode" => Action::Mode(parse_name(&value).ok_or("Unknown mode.")?),
             "profile" => Action::Profile(parse_name(&value).ok_or("Unknown destination.")?),
+            "project" => Action::Project(value.trim().to_owned()),
             "clarify" => Action::Clarify(parse_clarification(&value)?),
             "clarify_batch" => Action::ClarifyBatch(parse_clarification_batch(&value)?),
             "unclarify" => Action::Unclarify(parse_unclarify(&value)?),
+            "reject" => Action::Reject(parse_assumption(&value)?),
+            "unreject" => Action::Unreject(parse_assumption(&value)?),
             "copy" => Action::Copy(non_empty(value)),
             "replace" => Action::Replace(non_empty(value)),
             "swap" => Action::Swap(non_empty(value)),
@@ -131,6 +158,8 @@ pub enum Finish {
     Stale,
     /// The app holds the rewrite.
     Replaced,
+    /// The input needed no changes; nothing was written and clipboard/selection stayed untouched.
+    Unchanged,
     /// Nothing was replaced, or that could not be confirmed. Show the popup, with
     /// keyboard focus only when the user is still where they pressed the shortcut.
     Review { focus: bool },
@@ -148,7 +177,7 @@ pub enum Trigger {
     Manual,
 }
 
-pub type Outcome = Result<(String, Vec<Gap>), &'static str>;
+pub type Outcome = Result<Reply, &'static str>;
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// Receives the visible rewrite so far and the current stream phase.
 pub type Update = Box<dyn Fn(&str, StreamPhase) + Send + Sync>;
@@ -191,18 +220,52 @@ fn chosen_text<'a>(override_text: &'a Option<String>, fallback: &'a str) -> &'a 
         .unwrap_or(fallback)
 }
 
+/// Builds Copy/Replace/Swap output: restores placeholders only inside the
+/// rewrite, never over evidence, and never emits an attachment without a rewrite.
+fn output_text(
+    override_text: &Option<String>,
+    rewrite: &str,
+    vault: &SecretVault,
+    clarifications: &[Clarification],
+) -> Option<String> {
+    let chosen = chosen_text(override_text, rewrite);
+    if chosen.trim().is_empty() {
+        return None;
+    }
+    let restored = redact::restore(chosen, vault).text;
+    if restored.trim().is_empty() {
+        return None;
+    }
+    Some(compose::attach(&restored, clarifications))
+}
+
 fn validate_clarification(c: Clarification) -> Result<Clarification, String> {
     let label = c.label.trim();
-    let answer = c.answer.trim();
     if label.is_empty() || label.chars().count() > 40 {
         return Err("Questions need a label under 40 characters.".into());
     }
-    if answer.is_empty() || answer.chars().count() > 200 {
+    if c.evidence {
+        if c.answer.trim().is_empty() {
+            return Err("Paste the evidence before attaching.".into());
+        }
+        if c.answer.chars().count() > prompt::EVIDENCE_LIMIT {
+            return Err("Evidence must be 8,000 characters or fewer.".into());
+        }
+        // Preserve indentation and blank lines; mask credentials before View stores it.
+        return Ok(Clarification {
+            label: redact::mask_context(label),
+            answer: redact::mask_context(&c.answer),
+            evidence: true,
+        });
+    }
+    let answer = c.answer.trim();
+    if answer.is_empty() || answer.chars().count() > prompt::ANSWER_LIMIT {
         return Err("Answers must be 1 to 200 characters.".into());
     }
     Ok(Clarification {
-        label: label.into(),
-        answer: answer.into(),
+        label: redact::mask_context(label),
+        answer: redact::mask_context(answer),
+        evidence: false,
     })
 }
 
@@ -227,18 +290,32 @@ fn parse_unclarify(value: &str) -> Result<String, String> {
     Ok(label.into())
 }
 
+/// Reads an assumption text to reject or restore.
+fn parse_assumption(value: &str) -> Result<String, String> {
+    let text = value.trim();
+    if text.is_empty() {
+        return Err("Invalid assumption.".into());
+    }
+    Ok(text.into())
+}
+
 /// Adds an answer, replacing an earlier answer to the same question.
 fn add_clarification(list: &mut Vec<Clarification>, next: Clarification) -> Result<(), String> {
-    if let Some(existing) = list
+    let mut candidate = list.clone();
+    if let Some(existing) = candidate
         .iter_mut()
         .find(|c| c.label.eq_ignore_ascii_case(&next.label))
     {
         *existing = next;
-    } else if list.len() >= 6 {
+    } else if candidate.len() >= 6 {
         return Err("You can answer up to 6 questions.".into());
     } else {
-        list.push(next);
+        candidate.push(next);
     }
+    if candidate.iter().filter(|c| c.evidence).count() > prompt::EVIDENCE_MAX {
+        return Err("You can attach up to 2 evidence items.".into());
+    }
+    *list = candidate;
     Ok(())
 }
 
@@ -249,6 +326,17 @@ fn open_gaps(gaps: Vec<Gap>, answered: &[Clarification]) -> Vec<Gap> {
             !answered
                 .iter()
                 .any(|c| c.label.eq_ignore_ascii_case(&g.label))
+        })
+        .collect()
+}
+
+/// Assumptions the user already rejected are never listed again.
+fn open_assumptions(assumptions: Vec<String>, rejected: &[String]) -> Vec<String> {
+    assumptions
+        .into_iter()
+        .filter(|a| {
+            let t = a.trim();
+            !t.is_empty() && !rejected.iter().any(|r| r.trim().eq_ignore_ascii_case(t))
         })
         .collect()
 }
@@ -273,15 +361,19 @@ struct CacheKey {
     profile: Profile,
     mode: Mode,
     clarifications: Vec<Clarification>,
+    rejected: Vec<String>,
     model: String,
     spellbook: String,
     gaps_enabled: bool,
+    data_policy: DataPolicy,
 }
 
 #[derive(Clone)]
 struct CacheEntry {
     text: String,
+    change: Change,
     gaps: Vec<Gap>,
+    assumptions: Vec<String>,
     warnings: Vec<Violation>,
 }
 
@@ -298,8 +390,18 @@ struct Session {
     last_warnings: Vec<Violation>,
     cache: Vec<(CacheKey, CacheEntry)>,
     task: Option<tauri::async_runtime::JoinHandle<()>>,
-    /// When the last direct replacement was written.
+    /// When the last direct replacement was written (or finished unchanged).
     replaced: Option<Instant>,
+    /// When the last direct replacement returned `Unchanged`, and a hash of its input,
+    /// so a late cancel press on the same selection does not start another paid rewrite.
+    unchanged: Option<(Instant, u64)>,
+}
+
+fn input_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Session {
@@ -413,6 +515,29 @@ impl Rewrites {
         (self.publish)(&s.view);
     }
 
+    fn sync_projects(&self, s: &mut Session) {
+        let (projects, project) = self.prefs.read(|p| {
+            let list = p
+                .projects
+                .iter()
+                .map(|proj| ProjectChoice {
+                    id: proj.id.clone(),
+                    name: proj.name.clone(),
+                })
+                .collect();
+            (list, p.active_project_id().to_owned())
+        });
+        s.view.projects = projects;
+        s.view.project = project;
+    }
+
+    fn allows_evidence(&self, s: &Session) -> bool {
+        s.view.profile == Profile::Coding
+            && matches!(s.view.mode, Mode::Clarify | Mode::Spec)
+            && !s.view.direct
+            && self.prefs.read(|p| p.gaps)
+    }
+
     /// Starts a session: captures text and rewrites it, or waits for input.
     /// False when the press only came too late to cancel a direct replacement.
     pub fn open(self: &Arc<Self>, trigger: Trigger) -> bool {
@@ -423,12 +548,17 @@ impl Rewrites {
         }
         .filter(|c| !c.text.trim().is_empty());
         let mut s = self.session.guard();
-        // A caret follows a finished replacement. With a new selection, it is a new request.
-        if trigger == Trigger::Direct
-            && !capture.as_ref().is_some_and(|c| c.selected)
+        // A caret follows a finished replacement, and an unchanged selection stays selected.
+        // In either case, ignore a late press meant to cancel; a new selection starts fresh.
+        let late_replace = !capture.as_ref().is_some_and(|c| c.selected)
             && s.replaced
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
-        {
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(1500));
+        let late_unchanged = capture.as_ref().is_some_and(|c| {
+            let h = input_hash(&c.text);
+            s.unchanged
+                .is_some_and(|(at, prev)| prev == h && at.elapsed() < Duration::from_millis(1500))
+        });
+        if trigger == Trigger::Direct && (late_replace || late_unchanged) {
             log::info!("Ignored a press right after a direct replacement");
             self.desktop.clear();
             return false;
@@ -449,6 +579,7 @@ impl Rewrites {
                 s.view.replace = c.writable;
                 // Without a selection to replace, show the rewrite before anything changes.
                 s.view.direct = trigger == Trigger::Direct && c.writable && c.selected;
+                self.sync_projects(&mut s);
                 self.run(&mut s, None);
             }
             None => {
@@ -458,6 +589,7 @@ impl Rewrites {
                 s.view.phase = Phase::Input;
                 s.view.stream_phase = StreamPhase::Idle;
                 s.view.manual = true;
+                self.sync_projects(&mut s);
                 self.publish(&mut s);
             }
         }
@@ -484,6 +616,17 @@ impl Rewrites {
         if s.view.id != id || !s.view.direct || s.view.phase == Phase::Streaming {
             return Finish::Stale;
         }
+        if s.view.phase == Phase::Ready && s.view.change == Change::Unchanged {
+            // Write nothing and leave selection and clipboard untouched.
+            let hash = input_hash(&s.input);
+            drop(s);
+            self.close();
+            let now = Instant::now();
+            let mut s = self.session.guard();
+            s.replaced = Some(now);
+            s.unchanged = Some((now, hash));
+            return Finish::Unchanged;
+        }
         s.view.direct = false;
         self.publish(&mut s);
         // Nobody has read this rewrite yet. If it lost a link, a number or a
@@ -502,7 +645,9 @@ impl Rewrites {
             return Finish::Review { focus: false };
         }
         if write && self.apply(id, Action::Replace(None)) == Ok(Effect::HidePopup) {
-            self.session.guard().replaced = Some(Instant::now());
+            let mut s = self.session.guard();
+            s.replaced = Some(Instant::now());
+            s.unchanged = None;
             return Finish::Replaced;
         }
         Finish::Review { focus: true }
@@ -613,14 +758,35 @@ impl Rewrites {
                     self.refresh(&mut s);
                 }
             }
+            Action::Project(project_id) => {
+                drop(s);
+                self.prefs.update(|p| p.use_project(&project_id))?;
+                let mut s = self.session.guard();
+                if s.view.id == id {
+                    self.sync_projects(&mut s);
+                    self.refresh(&mut s);
+                }
+            }
             Action::Clarify(answer) => {
                 if s.view.phase == Phase::Ready {
+                    if answer.evidence && !self.allows_evidence(&s) {
+                        return Err(
+                            "Evidence can only be attached for Coding in Clarify or Spec mode with questions on."
+                                .into(),
+                        );
+                    }
                     add_clarification(&mut s.view.clarifications, answer)?;
                     self.rerun(&mut s, None);
                 }
             }
             Action::ClarifyBatch(answers) => {
                 if s.view.phase == Phase::Ready && !answers.is_empty() {
+                    if answers.iter().any(|a| a.evidence) && !self.allows_evidence(&s) {
+                        return Err(
+                            "Evidence can only be attached for Coding in Clarify or Spec mode with questions on."
+                                .into(),
+                        );
+                    }
                     let mut next = s.view.clarifications.clone();
                     for answer in answers {
                         add_clarification(&mut next, answer)?;
@@ -640,20 +806,63 @@ impl Rewrites {
                     }
                 }
             }
+            Action::Reject(text) => {
+                if s.view.phase == Phase::Ready {
+                    let Some(pos) = s.view.assumptions.iter().position(|a| a.trim() == text) else {
+                        return Err("That assumption isn’t listed for this rewrite.".into());
+                    };
+                    if s.view.rejected.len() >= 6 {
+                        return Err("You can reject up to 6 assumptions.".into());
+                    }
+                    let assumption = s.view.assumptions.remove(pos);
+                    if !s
+                        .view
+                        .rejected
+                        .iter()
+                        .any(|r| r.trim().eq_ignore_ascii_case(assumption.trim()))
+                    {
+                        s.view.rejected.push(assumption);
+                    }
+                    self.rerun(&mut s, None);
+                }
+            }
+            Action::Unreject(text) => {
+                if s.view.phase == Phase::Ready {
+                    let before = s.view.rejected.len();
+                    s.view
+                        .rejected
+                        .retain(|r| !r.trim().eq_ignore_ascii_case(&text));
+                    if s.view.rejected.len() != before {
+                        self.rerun(&mut s, None);
+                    }
+                }
+            }
             Action::Copy(override_text) => {
                 if s.view.phase == Phase::Ready {
-                    let chosen = chosen_text(&override_text, &s.view.text);
-                    let restored = redact::restore(chosen, &s.vault).text;
-                    if !self.desktop.copy(&restored) {
+                    let Some(out) = output_text(
+                        &override_text,
+                        &s.view.text,
+                        &s.vault,
+                        &s.view.clarifications,
+                    ) else {
+                        return Err("There is no rewrite to copy.".into());
+                    };
+                    if !self.desktop.copy(&out) {
                         return Err("Could not copy this rewrite.".into());
                     }
                 }
             }
             Action::Replace(override_text) => {
                 if s.can_edit(id) {
-                    let chosen = chosen_text(&override_text, &s.view.text);
-                    let restored = redact::restore(chosen, &s.vault).text;
-                    let text = fit_spacing(&s.input, &restored);
+                    let Some(out) = output_text(
+                        &override_text,
+                        &s.view.text,
+                        &s.vault,
+                        &s.view.clarifications,
+                    ) else {
+                        return Ok(Effect::None);
+                    };
+                    let text = fit_spacing(&s.input, &out);
                     drop(s);
                     match self.desktop.replace(&text) {
                         ReplaceOutcome::Replaced => {
@@ -673,11 +882,17 @@ impl Rewrites {
             // Nothing is written to another app and the clipboard is untouched.
             Action::Swap(override_text) => {
                 if !s.can_edit(id) {
-                    let chosen = chosen_text(&override_text, &s.view.text);
-                    let restored = redact::restore(chosen, &s.vault).text;
-                    if s.swap_into_input(restored) {
-                        self.desktop.clear();
-                        self.publish(&mut s);
+                    if let Some(out) = output_text(
+                        &override_text,
+                        &s.view.text,
+                        &s.vault,
+                        &s.view.clarifications,
+                    ) {
+                        if s.swap_into_input(out) {
+                            self.sync_projects(&mut s);
+                            self.desktop.clear();
+                            self.publish(&mut s);
+                        }
                     }
                 }
             }
@@ -699,15 +914,18 @@ impl Rewrites {
             profile: s.view.profile,
             mode: s.view.mode,
             clarifications: s.view.clarifications.clone(),
+            rejected: s.view.rejected.clone(),
             model: p.model.clone(),
             spellbook: redact::mask_context(&p.spellbook_for(s.view.profile)),
             // Nobody sees the questions when the rewrite goes straight into the app.
             gaps_enabled: p.gaps && !s.view.direct,
+            data_policy: p.data_policy,
         })
     }
 
     /// Starts streaming a rewrite of `s.input` under the current id.
     fn run(self: &Arc<Self>, s: &mut Session, retry_directive: Option<RetryDirective>) {
+        self.sync_projects(s);
         let (redacted_input, vault) = redact::redact(&s.input);
         s.vault = vault;
         s.view.masked_secrets = s.vault.len() as u32;
@@ -732,9 +950,16 @@ impl Rewrites {
             .map(|c| Clarification {
                 label: redact::mask_context(&c.label),
                 answer: redact::mask_context(&c.answer),
+                evidence: c.evidence,
             })
             .collect();
+        let rejected: Vec<String> = cache_key
+            .rejected
+            .iter()
+            .map(|r| redact::mask_context(r))
+            .collect();
         let gaps_enabled = cache_key.gaps_enabled;
+        let data_policy = cache_key.data_policy;
         let reasoning_effort = prompt::default_reasoning_effort(mode);
         let request = prompt::Request {
             profile,
@@ -742,11 +967,14 @@ impl Rewrites {
             spellbook: &cache_key.spellbook,
             clarifications: &clarifications,
             gaps: gaps_enabled,
+            rejected: &rejected,
+            data_policy,
             retry: retry_ctx,
             reasoning_effort,
             ..prompt::Request::new(&redacted_input)
         };
         let wanted = request.wants_gaps();
+        let wants_evidence = request.wants_evidence();
         let payload = prompt::payload(&cache_key.model, &request);
         let fallback =
             reasoning_effort.map(|_| prompt::payload_without_reasoning(&cache_key.model, &request));
@@ -757,7 +985,9 @@ impl Rewrites {
         s.view.text.clear();
         s.view.error.clear();
         s.view.gaps.clear();
+        s.view.assumptions.clear();
         s.view.warnings.clear();
+        s.view.change = Change::Full;
         self.publish(s);
         let this = Arc::clone(self);
         s.task = Some(tauri::async_runtime::spawn(async move {
@@ -786,14 +1016,23 @@ impl Rewrites {
                 return;
             }
             match result {
-                Ok((text, raw_gaps)) => {
+                Ok(reply) => {
+                    let change = change::measure(&redacted_input, &reply.text);
+                    // Keep secrets redacted in View; Copy/Replace/Swap restore them verbatim.
+                    let text = if change == Change::Unchanged {
+                        redacted_input.clone()
+                    } else {
+                        reply.text
+                    };
                     let verify_req = prompt::Request {
                         profile,
                         mode,
                         gaps: gaps_enabled,
+                        rejected: &rejected,
+                        data_policy,
                         ..prompt::Request::new(&redacted_input)
                     };
-                    let mut warnings = verify::verify(&verify_req, &text, &raw_gaps);
+                    let mut warnings = verify::verify(&verify_req, &text, &reply.gaps);
                     for placeholder in s.vault.missing_from(&text) {
                         let warning = Violation::DroppedAnchor {
                             anchor: placeholder.into(),
@@ -803,14 +1042,24 @@ impl Rewrites {
                         }
                     }
                     let view_gaps = if wanted {
-                        open_gaps(raw_gaps, &s.view.clarifications)
+                        open_gaps(reply.gaps, &s.view.clarifications)
+                            .into_iter()
+                            .filter(|g| wants_evidence || !g.evidence)
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    let view_assumptions = if wanted {
+                        open_assumptions(reply.assumptions, &s.view.rejected)
                     } else {
                         vec![]
                     };
                     s.view.phase = Phase::Ready;
                     s.view.stream_phase = StreamPhase::Idle;
                     s.view.text = text.clone();
+                    s.view.change = change;
                     s.view.gaps = view_gaps.clone();
+                    s.view.assumptions = view_assumptions.clone();
                     s.view.warnings = warnings.clone();
                     s.last_rewrite = text.clone();
                     s.last_warnings = warnings.clone();
@@ -818,7 +1067,9 @@ impl Rewrites {
                         cache_key,
                         CacheEntry {
                             text,
+                            change,
                             gaps: view_gaps,
+                            assumptions: view_assumptions,
                             warnings,
                         },
                     );
@@ -828,7 +1079,10 @@ impl Rewrites {
                     s.view.stream_phase = StreamPhase::Idle;
                     s.view.error = message.into();
                     s.view.text.clear();
+                    s.view.gaps.clear();
+                    s.view.assumptions.clear();
                     s.view.warnings.clear();
+                    s.view.change = Change::Full;
                 }
             }
             this.publish(&mut s);
@@ -857,13 +1111,17 @@ impl Rewrites {
         s.view.profile = v.profile;
         s.view.mode = v.mode;
         s.view.clarifications = v.clarifications;
+        s.view.rejected = v.rejected;
         s.view.app = v.app;
+        s.view.projects = v.projects;
+        s.view.project = v.project;
         self.run(s, retry_directive);
     }
 
-    /// After a mode or destination change: serve a transient cache hit immediately,
+    /// After a mode, destination, or project change: serve a transient cache hit immediately,
     /// rewrite again if there is a rewrite, else just show it.
     fn refresh(self: &Arc<Self>, s: &mut Session) {
+        self.sync_projects(s);
         if matches!(s.view.phase, Phase::Streaming | Phase::Ready | Phase::Error) {
             let key = self.cache_key(s);
             if let Some(entry) = s.cache_get(&key).cloned() {
@@ -876,7 +1134,9 @@ impl Rewrites {
                 s.view.stream_phase = StreamPhase::Idle;
                 s.view.error.clear();
                 s.view.text = entry.text.clone();
+                s.view.change = entry.change;
                 s.view.gaps = entry.gaps;
+                s.view.assumptions = entry.assumptions;
                 s.view.warnings = entry.warnings.clone();
                 s.last_rewrite = entry.text;
                 s.last_warnings = entry.warnings;
@@ -974,10 +1234,12 @@ mod tests {
         s.view.gaps = vec![Gap {
             label: "A".into(),
             options: vec!["b".into()],
+            evidence: false,
         }];
         s.view.clarifications = vec![Clarification {
             label: "A".into(),
             answer: "b".into(),
+            evidence: false,
         }];
         let id = s.view.id;
         assert!(s.swap_into_input("Write a launch post.".into()));
@@ -1025,7 +1287,8 @@ mod tests {
             list,
             [Clarification {
                 label: "Audience".into(),
-                answer: "customers".into()
+                answer: "customers".into(),
+                evidence: false,
             }]
         );
         assert!(add(&mut list, "audience", "investors").is_ok());
@@ -1052,15 +1315,18 @@ mod tests {
             Gap {
                 label: "Audience".into(),
                 options: vec!["a".into()],
+                evidence: false,
             },
             Gap {
                 label: "Tone".into(),
                 options: vec!["b".into()],
+                evidence: false,
             },
         ];
         let answered = [Clarification {
             label: "audience".into(),
             answer: "x".into(),
+            evidence: false,
         }];
         let left = open_gaps(gaps, &answered);
         assert_eq!(left.len(), 1);
@@ -1088,6 +1354,11 @@ mod tests {
             "warnings",
             "masked_secrets",
             "stream_phase",
+            "change",
+            "assumptions",
+            "rejected",
+            "projects",
+            "project",
         ] {
             assert!(v.get(k).is_some(), "{k}");
         }
@@ -1097,6 +1368,11 @@ mod tests {
         assert_eq!(v["warnings"], serde_json::json!([]));
         assert_eq!(v["masked_secrets"], 0);
         assert_eq!(v["stream_phase"], "idle");
+        assert_eq!(v["change"], "full");
+        assert_eq!(v["assumptions"], serde_json::json!([]));
+        assert_eq!(v["rejected"], serde_json::json!([]));
+        assert_eq!(v["projects"], serde_json::json!([]));
+        assert_eq!(v["project"], "");
         let ready = View {
             phase: Phase::Ready,
             ..Default::default()
@@ -1129,10 +1405,12 @@ mod tests {
                 Clarification {
                     label: "Audience".into(),
                     answer: "devs".into(),
+                    evidence: false,
                 },
                 Clarification {
                     label: "Tone".into(),
                     answer: "terse".into(),
+                    evidence: false,
                 },
             ]))
         );
@@ -1140,6 +1418,24 @@ mod tests {
             Action::parse("unclarify", " Audience ".into()),
             Ok(Action::Unclarify("Audience".into()))
         );
+        assert_eq!(
+            Action::parse("project", " p-1 ".into()),
+            Ok(Action::Project("p-1".into()))
+        );
+        assert_eq!(
+            Action::parse("project", "".into()),
+            Ok(Action::Project("".into()))
+        );
+        assert_eq!(
+            Action::parse("reject", " Keep old layout ".into()),
+            Ok(Action::Reject("Keep old layout".into()))
+        );
+        assert_eq!(
+            Action::parse("unreject", " Keep old layout ".into()),
+            Ok(Action::Unreject("Keep old layout".into()))
+        );
+        assert!(Action::parse("reject", "   ".into()).is_err());
+        assert!(Action::parse("unreject", "".into()).is_err());
         assert_eq!(Action::parse("copy", "".into()), Ok(Action::Copy(None)));
         assert_eq!(
             Action::parse("copy", "custom".into()),
@@ -1188,6 +1484,14 @@ mod tests {
         fallbacks: Mutex<Vec<Option<Value>>>,
     }
 
+    fn reply(text: &str, gaps: Vec<Gap>) -> Outcome {
+        Ok(Reply {
+            text: text.into(),
+            gaps,
+            assumptions: vec![],
+        })
+    }
+
     impl Rewriter for FakeRewriter {
         fn rewrite(
             &self,
@@ -1202,7 +1506,7 @@ mod tests {
                 .script
                 .guard()
                 .pop_front()
-                .unwrap_or(Script::Reply(vec![], Ok(("Rewritten.".into(), vec![]))));
+                .unwrap_or(Script::Reply(vec![], reply("Rewritten.", vec![])));
             Box::pin(async move {
                 match next {
                     Script::Reply(parts, outcome) => {
@@ -1297,7 +1601,7 @@ mod tests {
                 ("Fix", StreamPhase::Writing),
                 ("Fix the login", StreamPhase::Writing),
             ],
-            Ok(("Fix the login bug.".into(), vec![])),
+            reply("Fix the login bug.", vec![]),
         ));
         h.rewrites.open(Trigger::Shortcut);
         h.rewrites.settle();
@@ -1385,7 +1689,7 @@ mod tests {
         h.script(Script::Hold(
             vec![("Fix", StreamPhase::Writing)],
             gate,
-            Ok(("Late rewrite.".into(), vec![])),
+            reply("Late rewrite.", vec![]),
         ));
         h.rewrites.open(Trigger::Shortcut);
         // Wait until the request is in flight.
@@ -1552,7 +1856,7 @@ mod tests {
     fn cancelling_a_direct_replacement_writes_nothing() {
         let h = Harness::new("direct-cancel", selection("fix login", true));
         let (_gate, held) = mpsc::channel();
-        h.script(Script::Hold(vec![], held, Ok(("Late.".into(), vec![]))));
+        h.script(Script::Hold(vec![], held, reply("Late.", vec![])));
         h.rewrites.open(Trigger::Direct);
         let id = h.rewrites.view().id;
         assert_eq!(h.rewrites.finish_direct(id), Finish::Stale);
@@ -1638,19 +1942,18 @@ mod tests {
             Gap {
                 label: "Audience".into(),
                 options: vec!["customers".into()],
+                evidence: false,
             },
             Gap {
                 label: "Tone".into(),
                 options: vec!["casual".into()],
+                evidence: false,
             },
         ];
+        h.script(Script::Reply(vec![], reply("Write a post.", gaps.clone())));
         h.script(Script::Reply(
             vec![],
-            Ok(("Write a post.".into(), gaps.clone())),
-        ));
-        h.script(Script::Reply(
-            vec![],
-            Ok(("Write a post for customers.".into(), gaps)),
+            reply("Write a post for customers.", gaps),
         ));
         h.rewrites.open(Trigger::Shortcut);
         h.rewrites.settle();
@@ -1658,6 +1961,7 @@ mod tests {
         let answer = Clarification {
             label: "audience".into(),
             answer: "customers".into(),
+            evidence: false,
         };
         h.act(Action::Clarify(answer)).unwrap();
         let v = h.rewrites.view();
@@ -1695,10 +1999,7 @@ mod tests {
         let h = Harness::new("redact", desktop);
         h.script(Script::Reply(
             vec![],
-            Ok((
-                "Authenticate with <API_KEY_1> to call the API.".into(),
-                vec![],
-            )),
+            reply("Authenticate with <API_KEY_1> to call the API.", vec![]),
         ));
         h.rewrites.open(Trigger::Shortcut);
         h.rewrites.settle();
@@ -1733,7 +2034,7 @@ mod tests {
         let h2 = Harness::new("redact-swap", selection(&input, false));
         h2.script(Script::Reply(
             vec![],
-            Ok(("Call API with <API_KEY_1>.".into(), vec![])),
+            reply("Call API with <API_KEY_1>.", vec![]),
         ));
         h2.rewrites.open(Trigger::Shortcut);
         h2.rewrites.settle();
@@ -1755,7 +2056,7 @@ mod tests {
             })
             .unwrap();
         for _ in 0..2 {
-            h.script(Script::Reply(vec![], Ok(("Use the key.".into(), vec![]))));
+            h.script(Script::Reply(vec![], reply("Use the key.", vec![])));
         }
         h.rewrites.open(Trigger::Shortcut);
         h.rewrites.settle();
@@ -1769,6 +2070,7 @@ mod tests {
         h.act(Action::Clarify(Clarification {
             label: "Where".into(),
             answer: key.into(),
+            evidence: false,
         }))
         .unwrap();
         let calls = h.rewriter.calls.guard();
@@ -1786,23 +2088,20 @@ mod tests {
         // First rewrite drops the backtick anchor `auth_token`.
         h.script(Script::Reply(
             vec![],
-            Ok(("Fix the login issue on POST /api/v1/login.".into(), vec![])),
+            reply("Fix the login issue on POST /api/v1/login.", vec![]),
         ));
         // Repair fixes it.
         h.script(Script::Reply(
             vec![],
-            Ok((
-                "Fix `auth_token` handling on POST /api/v1/login.".into(),
-                vec![],
-            )),
+            reply("Fix `auth_token` handling on POST /api/v1/login.", vec![]),
         ));
         // AlternateAngle retry produces a fresh rewrite.
         h.script(Script::Reply(
             vec![],
-            Ok((
-                "Investigate `auth_token` failures on POST /api/v1/login.".into(),
+            reply(
+                "Investigate `auth_token` failures on POST /api/v1/login.",
                 vec![],
-            )),
+            ),
         ));
 
         h.rewrites.open(Trigger::Shortcut);
@@ -1842,14 +2141,8 @@ mod tests {
     #[test]
     fn transient_mode_memoization_and_reasoning_effort() {
         let h = Harness::new("memo", selection("fix login bug", true));
-        h.script(Script::Reply(
-            vec![],
-            Ok(("Clarified login fix.".into(), vec![])),
-        ));
-        h.script(Script::Reply(
-            vec![],
-            Ok(("Polished login fix.".into(), vec![])),
-        ));
+        h.script(Script::Reply(vec![], reply("Clarified login fix.", vec![])));
+        h.script(Script::Reply(vec![], reply("Polished login fix.", vec![])));
         h.rewrites.open(Trigger::Shortcut);
         h.rewrites.settle();
         assert_eq!(h.rewriter.calls.guard().len(), 1);
@@ -1880,7 +2173,7 @@ mod tests {
         // Retry evicts the Clarify cache entry and calls Rewriter.
         h.script(Script::Reply(
             vec![],
-            Ok(("Alternate clarified login fix.".into(), vec![])),
+            reply("Alternate clarified login fix.", vec![]),
         ));
         h.act(Action::Retry).unwrap();
         assert_eq!(h.rewriter.calls.guard().len(), 3);
@@ -1890,17 +2183,14 @@ mod tests {
     #[test]
     fn batched_and_reversible_clarifications_trigger_one_rewrite_each() {
         let h = Harness::new("clarify-batch", selection("write release notes", true));
+        h.script(Script::Reply(vec![], reply("Draft release notes.", vec![])));
         h.script(Script::Reply(
             vec![],
-            Ok(("Draft release notes.".into(), vec![])),
+            reply("Draft terse release notes for developers.", vec![]),
         ));
         h.script(Script::Reply(
             vec![],
-            Ok(("Draft terse release notes for developers.".into(), vec![])),
-        ));
-        h.script(Script::Reply(
-            vec![],
-            Ok(("Draft release notes for developers.".into(), vec![])),
+            reply("Draft release notes for developers.", vec![]),
         ));
 
         h.rewrites.open(Trigger::Shortcut);
@@ -1912,10 +2202,12 @@ mod tests {
             Clarification {
                 label: "Audience".into(),
                 answer: "developers".into(),
+                evidence: false,
             },
             Clarification {
                 label: "Tone".into(),
                 answer: "terse".into(),
+                evidence: false,
             },
         ]))
         .unwrap();
@@ -1931,5 +2223,462 @@ mod tests {
         // Unclarify on a missing label is a no-op.
         h.act(Action::Unclarify("nonexistent".into())).unwrap();
         assert_eq!(h.rewriter.calls.guard().len(), 3);
+    }
+
+    fn coding_selection(text: &str, writable: bool) -> Arc<FakeDesktop> {
+        let text = text.to_string();
+        FakeDesktop::new(move |s| {
+            s.capture = Some(Capture {
+                text,
+                context: Context {
+                    bundle: "com.microsoft.VSCode".into(),
+                    host: "".into(),
+                    app: "Visual Studio Code".into(),
+                },
+                selected: true,
+                writable,
+            })
+        })
+    }
+
+    #[test]
+    fn evidence_validates_masks_filters_and_survives_cache_and_rerun() {
+        let h = Harness::new("evidence", coding_selection("fix the crash", true));
+        let evidence_gap = Gap {
+            label: "Error message".into(),
+            options: vec![],
+            evidence: true,
+        };
+        h.script(Script::Reply(
+            vec![],
+            reply("Investigate the crash.", vec![evidence_gap.clone()]),
+        ));
+        h.rewrites.open(Trigger::Shortcut);
+        h.rewrites.settle();
+        let v = h.rewrites.view();
+        assert_eq!(v.profile, Profile::Coding);
+        assert_eq!(v.gaps.len(), 1);
+        assert!(v.gaps[0].evidence);
+
+        // Blank and oversized evidence fail while keeping the current rewrite on screen.
+        let blank = serde_json::json!({"label":"Error message","answer":"   \n ","evidence":true})
+            .to_string();
+        assert!(Action::parse("clarify", blank).is_err());
+        let too_long = serde_json::json!({
+            "label": "Error message",
+            "answer": "x".repeat(prompt::EVIDENCE_LIMIT + 1),
+            "evidence": true
+        })
+        .to_string();
+        assert!(Action::parse("clarify", too_long).is_err());
+        assert_eq!(h.rewrites.view().text, "Investigate the crash.");
+
+        // Indentation, blank lines and masking on accept.
+        let secret = "sk-proj-1234567890abcdefghij1234";
+        let raw_ev = format!("  line 1\n\n    key={secret}");
+        let payload = serde_json::json!({
+            "label": "Error message",
+            "answer": raw_ev,
+            "evidence": true
+        })
+        .to_string();
+        let parsed = Action::parse("clarify", payload).unwrap();
+        h.script(Script::Reply(
+            vec![],
+            reply("Investigate the crash using the attached error.", vec![]),
+        ));
+        h.act(parsed).unwrap();
+        let v = h.rewrites.view();
+        assert_eq!(v.text, "Investigate the crash using the attached error.");
+        assert_eq!(v.clarifications.len(), 1);
+        assert!(v.clarifications[0].evidence);
+        assert_eq!(v.clarifications[0].answer, "  line 1\n\n    key=[redacted]");
+        assert!(!h.rewriter.calls.guard()[1].to_string().contains(secret));
+
+        // Second evidence item works; third fails while keeping current rewrite.
+        h.script(Script::Reply(
+            vec![],
+            reply("Investigate using both attachments.", vec![]),
+        ));
+        h.act(Action::Clarify(Clarification {
+            label: "Failing test".into(),
+            answer: "cargo test fail".into(),
+            evidence: true,
+        }))
+        .unwrap();
+        let err = h.act(Action::Clarify(Clarification {
+            label: "Logs".into(),
+            answer: "panic".into(),
+            evidence: true,
+        }));
+        assert!(err.is_err());
+        assert_eq!(
+            h.rewrites.view().text,
+            "Investigate using both attachments."
+        );
+        assert_eq!(h.rewrites.view().clarifications.len(), 2);
+
+        // Removing one evidence item rewrites and drops it from View; mode switch cache keeps evidence.
+        h.script(Script::Reply(
+            vec![],
+            reply("Investigate with one attachment.", vec![]),
+        ));
+        h.act(Action::Unclarify("Failing test".into())).unwrap();
+        assert_eq!(h.rewrites.view().clarifications.len(), 1);
+        assert!(h.rewrites.view().clarifications[0].evidence);
+
+        // Evidence gaps are dropped outside Coding + Clarify/Spec.
+        h.script(Script::Reply(
+            vec![],
+            reply("Fix the crash.", vec![evidence_gap]),
+        ));
+        h.act(Action::Mode(Mode::Polish)).unwrap();
+        assert!(h.rewrites.view().gaps.is_empty());
+        assert!(h
+            .act(Action::Clarify(Clarification {
+                label: "Another".into(),
+                answer: "trace".into(),
+                evidence: true,
+            }))
+            .is_err());
+
+        // Switching back to Clarify serves cache with evidence intact.
+        let calls_before = h.rewriter.calls.guard().len();
+        h.act(Action::Mode(Mode::Clarify)).unwrap();
+        assert_eq!(h.rewriter.calls.guard().len(), calls_before);
+        assert_eq!(h.rewrites.view().clarifications.len(), 1);
+    }
+
+    #[test]
+    fn copy_replace_and_swap_attach_evidence_without_restoring_over_evidence() {
+        let secret = "sk-proj-1234567890abcdefghij1234";
+        let ev_secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+        let desktop = coding_selection(&format!(" fix crash with {secret} "), true);
+        desktop.state().replace = ReplaceOutcome::Replaced;
+        let h = Harness::new("attach-no-restore", desktop);
+        h.script(Script::Reply(
+            vec![],
+            reply("Fix the crash using <API_KEY_1>.", vec![]),
+        ));
+        h.script(Script::Reply(
+            vec![],
+            reply(
+                "Fix the crash using <API_KEY_1> and attached trace.",
+                vec![],
+            ),
+        ));
+        h.rewrites.open(Trigger::Shortcut);
+        h.rewrites.settle();
+        let ev_action = Action::parse(
+            "clarify",
+            serde_json::json!({
+                "label": "Error",
+                "answer": format!("  saw <API_KEY_1>\n```\ncode\n```\n  token={ev_secret}"),
+                "evidence": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h.act(ev_action).unwrap();
+        assert_eq!(
+            h.rewrites.view().text,
+            "Fix the crash using <API_KEY_1> and attached trace."
+        );
+
+        // Copy restores <API_KEY_1> in the rewrite, keeps literal <API_KEY_1> and [redacted] in evidence,
+        // and uses a fence longer than the triple backticks inside the evidence.
+        h.act(Action::Copy(Some("Reverted <API_KEY_1>.".into())))
+            .unwrap();
+        let copied = h.desktop.state().copied[0].clone();
+        assert!(copied.starts_with(&format!("Reverted {secret}.")));
+        assert!(copied.contains("  saw <API_KEY_1>\n```\ncode\n```\n  token=[redacted]"));
+        assert!(copied.contains("\n````\n"));
+        assert!(!copied.contains(ev_secret));
+
+        // Blank override falls back to rewrite so attachment is never copied alone.
+        h.act(Action::Copy(Some("   ".into()))).unwrap();
+        assert!(h.desktop.state().copied[1]
+            .starts_with(&format!("Fix the crash using {secret} and attached trace.")));
+
+        // Replace attaches evidence and keeps selection spacing.
+        assert_eq!(
+            h.act(Action::Replace(Some("Use <API_KEY_1>.".into()))),
+            Ok(Effect::HidePopup)
+        );
+        let replaced = h.desktop.state().replaced[0].clone();
+        assert!(replaced.starts_with(&format!(" Use {secret}.")));
+        assert!(replaced.contains("  saw <API_KEY_1>\n```\ncode\n```\n  token=[redacted]"));
+        assert!(!replaced.contains(ev_secret));
+        assert!(replaced.ends_with(' '));
+
+        // Swap puts attached output into manual input without restoring over evidence.
+        let h2 = Harness::new(
+            "attach-swap",
+            coding_selection(&format!("use {secret}"), false),
+        );
+        h2.script(Script::Reply(vec![], reply("Use <API_KEY_1>.", vec![])));
+        h2.script(Script::Reply(vec![], reply("Use <API_KEY_1>.", vec![])));
+        h2.rewrites.open(Trigger::Shortcut);
+        h2.rewrites.settle();
+        let ev_action = Action::parse(
+            "clarify",
+            serde_json::json!({
+                "label": "Trace",
+                "answer": "literal <API_KEY_1>",
+                "evidence": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h2.act(ev_action).unwrap();
+        h2.act(Action::Swap(None)).unwrap();
+        let v2 = h2.rewrites.view();
+        assert_eq!(v2.phase, Phase::Input);
+        assert!(v2.clarifications.is_empty());
+        assert!(v2.text.starts_with(&format!("Use {secret}.")));
+        assert!(v2.text.contains("literal <API_KEY_1>"));
+    }
+
+    #[test]
+    fn unchanged_preserves_input_and_direct_replace_writes_nothing() {
+        let desktop = selection("  Keep   this exact text. ", true);
+        desktop.state().replace = ReplaceOutcome::Replaced;
+        let h = Harness::new("unchanged", desktop);
+        h.script(Script::Reply(
+            vec![],
+            reply("Keep this exact text.", vec![]),
+        ));
+        h.rewrites.open(Trigger::Shortcut);
+        h.rewrites.settle();
+        let v = h.rewrites.view();
+        assert_eq!(v.change, Change::Unchanged);
+        assert_eq!(v.text, "  Keep   this exact text. ");
+
+        // Retry after Unchanged sends AlternateAngle directive overriding leave-it-alone.
+        h.script(Script::Reply(
+            vec![],
+            reply("Please preserve this exact wording without edits.", vec![]),
+        ));
+        h.act(Action::Retry).unwrap();
+        assert_eq!(h.rewriter.calls.guard().len(), 2);
+        assert!(h.rewriter.calls.guard()[1]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("fresh angle"));
+
+        // Direct replace with Unchanged writes nothing and finishes quietly.
+        let desktop2 = selection("already clear", true);
+        desktop2.state().replace = ReplaceOutcome::Replaced;
+        let h2 = Harness::new("unchanged-direct", desktop2);
+        h2.script(Script::Reply(vec![], reply("already clear", vec![])));
+        h2.rewrites.open(Trigger::Direct);
+        let id = h2.rewrites.view().id;
+        h2.rewrites.settle();
+        assert_eq!(h2.rewrites.finish_direct(id), Finish::Unchanged);
+        assert!(h2.desktop.state().replaced.is_empty());
+        assert!(h2.desktop.state().copied.is_empty());
+        assert_eq!(h2.rewrites.view().phase, Phase::Idle);
+
+        // Late second direct press meant to cancel does not start another paid rewrite,
+        // whether the selection collapsed to a caret or stayed selected unchanged.
+        assert!(!h2.rewrites.open(Trigger::Direct));
+        assert_eq!(h2.rewriter.calls.guard().len(), 1);
+        h2.desktop.state().capture.as_mut().unwrap().selected = false;
+        assert!(!h2.rewrites.open(Trigger::Direct));
+        assert_eq!(h2.rewriter.calls.guard().len(), 1);
+        // Selecting different text (or pressing the main shortcut) still starts fresh.
+        h2.desktop.state().capture.as_mut().unwrap().selected = true;
+        h2.desktop.state().capture.as_mut().unwrap().text = "new selection".into();
+        assert!(h2.rewrites.open(Trigger::Direct) && h2.rewrites.direct());
+        h2.rewrites.settle();
+        assert_eq!(h2.rewriter.calls.guard().len(), 2);
+    }
+
+    #[test]
+    fn assumptions_reject_unreject_cache_and_never_relist() {
+        let h = Harness::new("assumptions", selection("redesign checkout", true));
+        h.script(Script::Reply(
+            vec![],
+            Ok(Reply {
+                text: "Redesign checkout.".into(),
+                gaps: vec![],
+                assumptions: vec![
+                    "The existing layout stays".into(),
+                    "Mobile is in scope".into(),
+                ],
+            }),
+        ));
+        h.rewrites.open(Trigger::Shortcut);
+        h.rewrites.settle();
+        assert_eq!(
+            h.rewrites.view().assumptions,
+            ["The existing layout stays", "Mobile is in scope"]
+        );
+
+        // Rejecting an unlisted assumption fails without rewriting.
+        assert!(h.act(Action::Reject("Not listed".into())).is_err());
+        assert_eq!(h.rewriter.calls.guard().len(), 1);
+
+        // Rejecting a listed assumption moves it to rejected, rewrites once, and filters re-listing.
+        h.script(Script::Reply(
+            vec![],
+            Ok(Reply {
+                text: "Redesign checkout with layout open.".into(),
+                gaps: vec![],
+                assumptions: vec![
+                    "the existing layout stays".into(),
+                    "Keep existing copy".into(),
+                ],
+            }),
+        ));
+        h.act(Action::Reject("The existing layout stays".into()))
+            .unwrap();
+        let v = h.rewrites.view();
+        assert_eq!(h.rewriter.calls.guard().len(), 2);
+        assert_eq!(v.rejected, ["The existing layout stays"]);
+        assert_eq!(v.assumptions, ["Keep existing copy"]);
+        assert!(h.rewriter.calls.guard()[1]
+            .to_string()
+            .contains("existing layout stays"));
+
+        // Unreject removes it and rewrites once; missing text is a no-op.
+        h.script(Script::Reply(
+            vec![],
+            Ok(Reply {
+                text: "Redesign checkout.".into(),
+                gaps: vec![],
+                assumptions: vec!["The existing layout stays".into()],
+            }),
+        ));
+        h.act(Action::Unreject("missing".into())).unwrap();
+        assert_eq!(h.rewriter.calls.guard().len(), 2);
+        h.act(Action::Unreject("the existing layout stays".into()))
+            .unwrap();
+        assert_eq!(h.rewriter.calls.guard().len(), 3);
+        assert!(h.rewrites.view().rejected.is_empty());
+        assert_eq!(h.rewrites.view().assumptions, ["The existing layout stays"]);
+
+        // Max 6 rejections enforced cleanly.
+        let many: Vec<String> = (1..=7).map(|i| format!("Assumption {i}")).collect();
+        h.script(Script::Reply(
+            vec![],
+            Ok(Reply {
+                text: "With many.".into(),
+                gaps: vec![],
+                assumptions: many,
+            }),
+        ));
+        h.act(Action::Retry).unwrap();
+        for i in 1..=6 {
+            h.script(Script::Reply(
+                vec![],
+                Ok(Reply {
+                    text: format!("Step {i}."),
+                    gaps: vec![],
+                    assumptions: vec![format!("Assumption {}", i + 1)],
+                }),
+            ));
+            h.act(Action::Reject(format!("Assumption {i}"))).unwrap();
+        }
+        assert_eq!(h.rewrites.view().rejected.len(), 6);
+        assert!(h.act(Action::Reject("Assumption 7".into())).is_err());
+        assert_eq!(h.rewrites.view().rejected.len(), 6);
+    }
+
+    #[test]
+    fn project_switcher_saves_masks_notes_and_caches() {
+        let secret = "sk-proj-1234567890abcdefghij1234";
+        let h = Harness::new("projects", coding_selection("fix auth", true));
+        let pid = h
+            .prefs
+            .update(|p| {
+                p.spellbook = "Global rule.".into();
+                p.notes.insert(Profile::Coding, "Dest rule.".into());
+                p.add_project("Web", 20_000)?;
+                let id = p.projects[0].id.clone();
+                p.save_project(&id, "Web", format!("Project rule {secret}."), 20_000)?;
+                Ok(id)
+            })
+            .unwrap();
+
+        h.script(Script::Reply(vec![], reply("No project.", vec![])));
+        h.rewrites.open(Trigger::Shortcut);
+        h.rewrites.settle();
+        let v = h.rewrites.view();
+        assert_eq!(
+            v.projects,
+            [ProjectChoice {
+                id: pid.clone(),
+                name: "Web".into(),
+            }]
+        );
+        assert_eq!(v.project, "");
+
+        // Unknown project id returns error.
+        assert!(h.act(Action::Project("missing".into())).is_err());
+
+        // Switching project saves active_project, joins + masks all 3 notes, and rewrites once.
+        h.script(Script::Reply(vec![], reply("With project.", vec![])));
+        h.act(Action::Project(pid.clone())).unwrap();
+        assert_eq!(h.prefs.get().active_project, pid);
+        assert_eq!(h.rewrites.view().project, pid);
+        assert_eq!(h.rewriter.calls.guard().len(), 2);
+        let outbound = h.rewriter.calls.guard()[1].to_string();
+        assert!(!outbound.contains(secret));
+        assert!(outbound.contains("Global rule."));
+        assert!(outbound.contains("Project rule [redacted]."));
+        assert!(outbound.contains("Dest rule."));
+
+        // Switching back to none serves cache without a new call.
+        h.act(Action::Project("".into())).unwrap();
+        assert_eq!(h.rewriter.calls.guard().len(), 2);
+        assert_eq!(h.rewrites.view().text, "No project.");
+        assert_eq!(h.rewrites.view().project, "");
+    }
+
+    #[test]
+    fn provider_privacy_flows_through_payload_and_reasoning_fallback() {
+        let h = Harness::new("privacy", selection("polish this line", true));
+        assert_eq!(h.prefs.get().data_policy, DataPolicy::NoCollection);
+        h.rewrites.open(Trigger::Shortcut);
+        h.rewrites.settle();
+        assert_eq!(
+            h.rewriter.calls.guard()[0]["provider"],
+            serde_json::json!({"data_collection":"deny"})
+        );
+
+        // Polish enables reasoning fallback, which must keep `provider`.
+        h.act(Action::Mode(Mode::Polish)).unwrap();
+        assert_eq!(
+            h.rewriter.calls.guard()[1]["provider"],
+            serde_json::json!({"data_collection":"deny"})
+        );
+        assert_eq!(
+            h.rewriter.fallbacks.guard()[1].as_ref().unwrap()["provider"],
+            serde_json::json!({"data_collection":"deny"})
+        );
+
+        // ZeroRetention sets zdr: true.
+        h.prefs
+            .update(|p| {
+                p.data_policy = DataPolicy::ZeroRetention;
+                Ok(())
+            })
+            .unwrap();
+        h.act(Action::Retry).unwrap();
+        assert_eq!(
+            h.rewriter.calls.guard()[2]["provider"],
+            serde_json::json!({"data_collection":"deny","zdr":true})
+        );
+
+        // Any omits provider.
+        h.prefs
+            .update(|p| {
+                p.data_policy = DataPolicy::Any;
+                Ok(())
+            })
+            .unwrap();
+        h.act(Action::Retry).unwrap();
+        assert!(h.rewriter.calls.guard()[3].get("provider").is_none());
     }
 }

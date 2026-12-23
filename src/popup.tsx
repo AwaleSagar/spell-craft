@@ -1,8 +1,11 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ChevronRight,
+  Folder,
   LoaderCircle,
   LockKeyhole,
   RefreshCw,
@@ -23,10 +26,19 @@ import {
   type Mode,
   type PopupAction,
   type Profile,
+  type ProjectChoice,
   type View,
   type Violation,
 } from "./ipc";
 import { windows } from "./platform";
+
+const EVIDENCE_LIMIT = 8000;
+const EVIDENCE_NEAR = 7200;
+// Counts characters as the backend does (code points, not UTF-16 units).
+const charCount = (text: string) => [...text].length;
+const lineCount = (text: string) =>
+  text ? text.split(/\r\n|\r|\n/).length : 0;
+const formatLines = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
 
 function formatViolation(w: Violation): string {
   switch (w.kind) {
@@ -133,6 +145,112 @@ function DestinationMenu({
     </div>
   );
 }
+function ProjectMenu({
+  projects,
+  project,
+  choose,
+}: {
+  projects: ProjectChoice[];
+  project: string;
+  choose: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    box.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+    const away = (e: MouseEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", away);
+    return () => document.removeEventListener("mousedown", away);
+  }, [open]);
+  const close = () => {
+    setOpen(false);
+    button.current?.focus();
+  };
+  const active = projects.find((p) => p.id === project);
+  const label = active ? active.name : "No project";
+  return (
+    <div className="destination project-switcher" ref={box}>
+      <button
+        ref={button}
+        type="button"
+        className="menu-button"
+        title="Project"
+        aria-label={`Project: ${label}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Folder size={12} />
+        <span className="name">{label}</span>
+        <ChevronDown size={12} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          aria-label="Project"
+          className="menu"
+          onKeyDown={(e) => {
+            const items = [
+              ...e.currentTarget.querySelectorAll<HTMLElement>(
+                "[role=menuitemradio]",
+              ),
+            ];
+            const at = items.indexOf(document.activeElement as HTMLElement);
+            if (e.key === "Home" || e.key === "End") {
+              e.preventDefault();
+              items[e.key === "Home" ? 0 : items.length - 1]?.focus();
+            } else if (e.key === "Escape") {
+              // Closes the menu only, not the popup.
+              e.stopPropagation();
+              close();
+            } else if (e.key === "Tab") {
+              setOpen(false);
+            } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              const step = e.key === "ArrowDown" ? 1 : -1;
+              items[(at + step + items.length) % items.length]?.focus();
+            }
+          }}
+        >
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={!active}
+            onClick={() => {
+              close();
+              if (active) choose("");
+            }}
+          >
+            <span className="check">{!active && <Check size={13} />}</span>
+            <span className="menu-label">No project</span>
+          </button>
+          {projects.map((p) => {
+            const selected = p.id === active?.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={selected}
+                onClick={() => {
+                  close();
+                  if (!selected) choose(p.id);
+                }}
+              >
+                <span className="check">{selected && <Check size={13} />}</span>
+                <span className="menu-label">{p.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 function Modes({ mode, choose }: { mode: Mode; choose: (m: Mode) => void }) {
   return (
     <div
@@ -164,24 +282,152 @@ function Modes({ mode, choose }: { mode: Mode; choose: (m: Mode) => void }) {
 }
 // The backend caps clarification labels at 40 characters.
 const clip = (label: string) => [...label].slice(0, 40).join("");
+function EvidenceGap({
+  label,
+  open,
+  onOpen,
+  onClose,
+  onAttach,
+}: {
+  label: string;
+  open: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+  onAttach: (label: string, answer: string) => Promise<boolean>;
+}) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(open);
+  const fieldId = useId();
+  useEffect(() => {
+    if (wasOpen.current && !open) trigger.current?.focus();
+    wasOpen.current = open;
+  }, [open]);
+  const count = charCount(text);
+  const over = count > EVIDENCE_LIMIT;
+  const near = !over && count >= EVIDENCE_NEAR;
+  const key = clip(label);
+  const close = () => {
+    onClose();
+  };
+  const submit = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    const ok = await onAttach(key, text);
+    setBusy(false);
+    if (ok) {
+      setText("");
+      onClose();
+    }
+  };
+  return (
+    <div className="gap evidence-gap" role="group" aria-label={label}>
+      <span className="gap-label" aria-hidden>
+        {label}
+      </span>
+      {!open && (
+        <button
+          ref={trigger}
+          type="button"
+          className="chip"
+          aria-expanded={false}
+          aria-label={`Paste ${label}`}
+          onClick={onOpen}
+        >
+          Paste…
+        </button>
+      )}
+      {open && (
+        <div className="evidence-editor">
+          <textarea
+            id={fieldId}
+            autoFocus
+            className="evidence-textarea"
+            aria-label={`Evidence for ${label}`}
+            aria-invalid={over}
+            aria-describedby={`${fieldId}-note ${fieldId}-count`}
+            placeholder="Paste output, logs, or code"
+            rows={4}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              const mod = windows
+                ? e.ctrlKey && !e.metaKey
+                : e.metaKey && !e.ctrlKey;
+              if (e.key === "Escape") {
+                // Closes the field only, not the popup.
+                e.stopPropagation();
+                close();
+              } else if (mod && !e.altKey && !e.shiftKey && e.key === "Enter") {
+                // Keeps the window-level staged-apply shortcut from firing.
+                e.preventDefault();
+                e.stopPropagation();
+                void submit();
+              }
+            }}
+          />
+          <div className="evidence-foot">
+            <div className="evidence-meta">
+              <span id={`${fieldId}-note`}>
+                Attached word for word. Credentials are masked.
+              </span>
+              <span
+                id={`${fieldId}-count`}
+                className={
+                  "evidence-count" + (over ? " danger" : near ? " near" : "")
+                }
+              >
+                {count}/{EVIDENCE_LIMIT}
+              </span>
+            </div>
+            <div className="evidence-actions">
+              <button type="button" className="push" onClick={close}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="push default"
+                disabled={!text.trim() || busy}
+                onClick={() => void submit()}
+              >
+                Attach
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 function Gaps({
   gaps,
   clarifications,
   staged,
   clarify,
+  attachEvidence,
   onStage,
+  onEditorChange,
 }: {
   gaps: Gap[];
   clarifications: Clarification[];
   staged: Record<string, string>;
   clarify: (label: string, answer: string) => void;
+  attachEvidence: (label: string, answer: string) => Promise<boolean>;
   onStage: (label: string, answer: string) => void;
+  onEditorChange: (open: boolean) => void;
 }) {
   const [other, setOther] = useState<string>();
   const [answer, setAnswer] = useState("");
+  const [openEvidence, setOpenEvidence] = useState<string>();
+  useEffect(() => {
+    onEditorChange(openEvidence !== undefined);
+  }, [openEvidence, onEditorChange]);
   const batch = gaps.length > 1;
   const applied = (label: string, option: string) =>
-    clarifications.some((c) => c.label === clip(label) && c.answer === option);
+    clarifications.some(
+      (c) => !c.evidence && c.label === clip(label) && c.answer === option,
+    );
   const pick = (label: string, value: string) => {
     const key = clip(label);
     if (batch) onStage(key, value);
@@ -190,6 +436,20 @@ function Gaps({
   return (
     <div className="gaps">
       {gaps.map((g) => {
+        if (g.evidence) {
+          return (
+            <EvidenceGap
+              key={g.label}
+              label={g.label}
+              open={openEvidence === g.label}
+              onOpen={() => setOpenEvidence(g.label)}
+              onClose={() =>
+                setOpenEvidence((cur) => (cur === g.label ? undefined : cur))
+              }
+              onAttach={attachEvidence}
+            />
+          );
+        }
         const key = clip(g.label);
         const stagedVal =
           batch && Object.hasOwn(staged, key) ? staged[key] : undefined;
@@ -265,6 +525,64 @@ function Gaps({
     </div>
   );
 }
+function Attachments({
+  items,
+  expanded,
+  onToggle,
+  onRemove,
+}: {
+  items: Clarification[];
+  expanded: ReadonlySet<string>;
+  onToggle: (label: string) => void;
+  onRemove: (label: string) => void;
+}) {
+  return (
+    <div className="attachments" aria-label="Attached evidence">
+      <div className="attachments-caption">
+        Included when you copy or replace
+      </div>
+      {items.map((item, i) => {
+        const isOpen = expanded.has(item.label);
+        const lines = lineCount(item.answer);
+        const bodyId = `attachment-body-${i}`;
+        return (
+          <div className="attachment" key={`${i}-${item.label}`}>
+            <div className="attachment-head">
+              <button
+                type="button"
+                className="attachment-toggle"
+                aria-expanded={isOpen}
+                aria-controls={bodyId}
+                onClick={() => onToggle(item.label)}
+              >
+                {isOpen ? (
+                  <ChevronDown size={12} />
+                ) : (
+                  <ChevronRight size={12} />
+                )}
+                <span className="attachment-label">{item.label}</span>
+                <span className="attachment-meta">{formatLines(lines)}</span>
+              </button>
+              <button
+                type="button"
+                className="attachment-remove"
+                aria-label={`Remove ${item.label}`}
+                onClick={() => onRemove(item.label)}
+              >
+                Remove
+              </button>
+            </div>
+            {isOpen && (
+              <pre id={bodyId} className="attachment-pre">
+                {item.answer}
+              </pre>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 const DIFF_KEY = "spellcraft.diff";
 // The popup's view of the session: the latest view the backend published,
 // ignoring anything older than what is already shown.
@@ -294,6 +612,10 @@ export function Popup() {
   const [hint, setHint] = useState<LintHint | null>(null);
   const [rejected, setRejected] = useState<Set<number>>(() => new Set());
   const [staged, setStaged] = useState<Record<string, string>>({});
+  const [expandedEvidence, setExpandedEvidence] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [changes, showChanges] = useState(() => {
     try {
       return localStorage.getItem(DIFF_KEY) === "true";
@@ -313,7 +635,7 @@ export function Popup() {
     return () => window.removeEventListener("focus", focusInput);
   }, []);
   const id = view?.id;
-  const action = async (name: PopupAction, value = "") => {
+  const action = async (name: PopupAction, value = ""): Promise<boolean> => {
     if (name !== "check") fail("");
     try {
       await act(id, name, value);
@@ -321,12 +643,14 @@ export function Popup() {
         copy(true);
         setTimeout(() => copy(false), 1500);
       }
+      return true;
     } catch (e) {
       fail(String(e));
+      return false;
     }
   };
-  // Mode and destination apply in any phase; the backend reruns the rewrite
-  // unless the user is still typing.
+  // Mode, destination, and project apply in any phase; the backend reruns the
+  // rewrite unless the user is still typing.
   const chooseMode = (m: Mode) => {
     const v = current.current;
     if (!v || v.mode === m) return;
@@ -336,6 +660,28 @@ export function Popup() {
   const chooseProfile = (p: Profile) => {
     void action("profile", p);
     if (current.current?.phase === "input") input.current?.focus();
+  };
+  const chooseProject = (projectId: string) => {
+    void action("project", projectId);
+    if (current.current?.phase === "input") input.current?.focus();
+  };
+  const attachEvidence = async (
+    label: string,
+    answer: string,
+  ): Promise<boolean> => {
+    const stagedItems = Object.entries(stagedRef.current).map(([l, a]) => ({
+      label: l,
+      answer: a,
+    }));
+    if (stagedItems.length > 0) {
+      const ok = await action(
+        "clarify_batch",
+        JSON.stringify([...stagedItems, { label, answer, evidence: true }]),
+      );
+      if (ok) setStaged({});
+      return ok;
+    }
+    return action("clarify", JSON.stringify({ label, answer, evidence: true }));
   };
   const submitStaged = () => {
     const items = Object.entries(stagedRef.current).map(([label, answer]) => ({
@@ -380,6 +726,8 @@ export function Popup() {
   useEffect(() => {
     setRejected(new Set());
     setStaged({});
+    setExpandedEvidence(new Set());
+    setEvidenceOpen(false);
   }, [id]);
   useEffect(() => {
     if (!view?.phase || view.manual || view.lost) return;
@@ -412,7 +760,12 @@ export function Popup() {
     const timer = setTimeout(() => setHint(liveHint), 400);
     return () => clearTimeout(timer);
   }, [liveHint]);
-  const canDiff = view?.phase === "ready" && !!view.original.trim();
+  const isUnchanged = view?.phase === "ready" && view.change === "unchanged";
+  const hasAttached = view?.clarifications.some((c) => c.evidence) ?? false;
+  const isUnchangedNoEvidence = isUnchanged && !hasAttached;
+  const isLight = view?.phase === "ready" && view.change === "light";
+  const canDiff =
+    view?.phase === "ready" && !isUnchanged && !!view.original.trim();
   const hunks = useMemo(
     () =>
       canDiff && (changes || rejected.size > 0)
@@ -433,15 +786,42 @@ export function Popup() {
         Rewriting…
       </main>
     );
-  const { phase, replace, lost, gaps, clarifications, warnings } = view;
+  const {
+    phase,
+    replace,
+    lost,
+    gaps,
+    clarifications,
+    warnings,
+    assumptions,
+    rejected: rejectedAssumptions,
+    projects,
+    project,
+  } = view;
+  const attached = clarifications.filter((c) => c.evidence);
+  const appliedAnswers = clarifications.filter((c) => !c.evidence);
   const showGaps = phase === "ready" && gaps.length > 0;
   const showPills =
-    phase !== "input" && phase !== "error" && clarifications.length > 0;
+    phase !== "input" && phase !== "error" && appliedAnswers.length > 0;
+  const showAttachments =
+    phase !== "input" && phase !== "error" && attached.length > 0;
+  const showAssumptions = phase === "ready" && assumptions.length > 0;
+  const showRejected = phase === "ready" && rejectedAssumptions.length > 0;
+  const showExtras = showGaps || showPills || showAssumptions || showRejected;
   const stagedCount = Object.keys(staged).length;
   const hasWarnings = phase === "ready" && warnings.length > 0;
   const hasSecrets = phase === "ready" && view.masked_secrets > 0;
   const hasReverted = phase === "ready" && rejected.size > 0 && hunks !== null;
-  const showMeta = hasWarnings || hasSecrets || hasReverted;
+  const showMeta =
+    hasWarnings || hasSecrets || hasReverted || isUnchanged || isLight;
+  const toggleEvidence = (label: string) => {
+    setExpandedEvidence((prev) => {
+      const next = new Set(prev);
+      if (next.has(label)) next.delete(label);
+      else next.add(label);
+      return next;
+    });
+  };
   const toggleHunk = (hunkId: number) => {
     setRejected((prev) => {
       const next = new Set(prev);
@@ -503,9 +883,25 @@ export function Popup() {
           choose={chooseProfile}
         />
         <Modes mode={view.mode} choose={chooseMode} />
+        {projects.length > 0 && (
+          <ProjectMenu
+            projects={projects}
+            project={project}
+            choose={chooseProject}
+          />
+        )}
       </div>
       {showMeta && (
         <div className="meta-bar">
+          {isUnchanged && (
+            <span className="badge change unchanged" role="status">
+              <CheckCircle2 size={11} />
+              {hasAttached
+                ? "Looks good. Evidence attached."
+                : "Looks good. No changes needed."}
+            </span>
+          )}
+          {isLight && <span className="badge change">Light edit</span>}
           {hasWarnings && (
             <div className="warnings" role="status">
               {warnings.map((w, i) => (
@@ -605,14 +1001,25 @@ export function Popup() {
           {phase === "streaming" && !streamStatus && (
             <span className="cursor" />
           )}
+          {showAttachments && (
+            <Attachments
+              items={attached}
+              expanded={expandedEvidence}
+              onToggle={toggleEvidence}
+              onRemove={(label) => void action("unclarify", label)}
+            />
+          )}
         </div>
       )}
-      {(showGaps || showPills) && (
-        // Answers and open questions share one scrolling panel below the rewrite.
-        <section className="extras" aria-label="Clarifying questions">
+      {showExtras && (
+        // Answers, open questions, and assumptions share one scrolling panel below the rewrite.
+        <section
+          className={"extras" + (evidenceOpen && showGaps ? " has-editor" : "")}
+          aria-label="Clarifying questions"
+        >
           {showPills && (
             <ul className="pills" aria-label="Applied answers">
-              {clarifications.map((c) => (
+              {appliedAnswers.map((c) => (
                 <li key={c.label}>
                   <span className="pill-text">
                     {c.label}: {c.answer}
@@ -638,8 +1045,46 @@ export function Popup() {
               clarify={(label, answer) =>
                 void action("clarify", JSON.stringify({ label, answer }))
               }
+              attachEvidence={attachEvidence}
               onStage={stageAnswer}
+              onEditorChange={setEvidenceOpen}
             />
+          )}
+          {(showAssumptions || showRejected) && (
+            <ul className="assumptions" aria-label="Assumptions">
+              {showAssumptions &&
+                assumptions.map((a, i) => (
+                  <li className="assumption" key={`a-${i}-${a}`}>
+                    <span className="assumption-text" title={`Assumed: ${a}`}>
+                      Assumed: {a}
+                    </span>
+                    <button
+                      type="button"
+                      className="pill-remove assumption-remove"
+                      aria-label={`Remove assumption: ${a}`}
+                      onClick={() => void action("reject", a)}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              {showRejected &&
+                rejectedAssumptions.map((r, i) => (
+                  <li className="assumption is-rejected" key={`r-${i}-${r}`}>
+                    <span className="assumption-text" title={r}>
+                      {r}
+                    </span>
+                    <button
+                      type="button"
+                      className="meta-action assumption-restore"
+                      aria-label={`Restore assumption: ${r}`}
+                      onClick={() => void action("unreject", r)}
+                    >
+                      Restore
+                    </button>
+                  </li>
+                ))}
+            </ul>
           )}
         </section>
       )}
@@ -664,7 +1109,10 @@ export function Popup() {
         </div>
       )}
       {(error || (lost && phase === "ready")) && (
-        <p role="status" className="lost">
+        <p
+          role={error ? "alert" : "status"}
+          className={error ? "lost action-error" : "lost"}
+        >
           {error ||
             view.error ||
             "The selection changed. Copy the rewrite, or Replace to keep editing it here."}
@@ -705,7 +1153,7 @@ export function Popup() {
             {(!lost || phase === "error") && (
               <button className="retry" onClick={() => action("retry")}>
                 <RefreshCw size={13} />
-                Retry
+                {isUnchanged ? "Rewrite anyway" : "Retry"}
               </button>
             )}
             {canDiff && (
@@ -738,7 +1186,11 @@ export function Popup() {
                 )}
                 <button
                   className={
-                    stagedCount > 0 ? "push" : replace ? "push" : "push default"
+                    stagedCount > 0
+                      ? "push"
+                      : isUnchangedNoEvidence || !replace
+                        ? "push default"
+                        : "push"
                   }
                   onClick={() => action("copy", composed)}
                 >
@@ -749,7 +1201,7 @@ export function Popup() {
                   // rewrite replaces the prompt in this popup for further editing.
                   <button
                     className={
-                      stagedCount > 0
+                      stagedCount > 0 || isUnchangedNoEvidence
                         ? "push"
                         : replace
                           ? "push default"

@@ -7,6 +7,8 @@ use crate::net::{Backend, CallError};
 use crate::prompt::{self, Clarification, Gap, Mode, Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use spellcraft_core::change::Change;
+use spellcraft_core::compose;
 use spellcraft_core::verify::{self, Violation};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,9 +72,24 @@ pub struct CaseResult {
     pub status: Status,
     /// The raw model output, including any gaps block.
     pub output: String,
-    /// The rewrite the app would show (`split_gaps`).
+    /// The rewrite the app would show (`split_reply`), without attached evidence.
     pub rewrite: String,
     pub gaps: Vec<Gap>,
+    /// Assumptions listed by `split_reply`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
+    /// Measured edit size between input and rewrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Change>,
+    /// Character count of the rewrite (excluding any gaps block or attached evidence).
+    #[serde(default)]
+    pub output_chars: usize,
+    /// True when the case expected `unchanged` but the rewrite was `light` or `full`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needless_rewrite: bool,
+    /// True when the case expected `full` but the rewrite was `unchanged`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_rewrite: bool,
     pub latency_ms: Option<u64>,
     pub first_token_ms: Option<u64>,
     pub provider: Option<String>,
@@ -180,15 +197,20 @@ fn run_single_trial(backend: &dyn Backend, case: &Case, cfg: &Config) -> CaseRes
     r.latency_ms = Some(out.latency_ms);
     r.first_token_ms = out.first_token_ms;
     r.provider = out.provider;
-    let (rewrite, gaps) = prompt::split_gaps(&out.text);
+    let reply = prompt::split_reply(&out.text);
     r.output = out.text;
-    r.rewrite = rewrite;
-    r.gaps = gaps;
+    r.rewrite = reply.text;
+    r.gaps = reply.gaps;
+    r.assumptions = reply.assumptions;
+    r.output_chars = r.rewrite.chars().count();
 
     let req = case.request();
     r.verify_violations = verify::verify(&req, &r.rewrite, &r.gaps);
 
     let checks = cases::check(case, &r.rewrite, &r.gaps);
+    r.change = Some(checks.change);
+    r.needless_rewrite = checks.needless_rewrite;
+    r.missed_rewrite = checks.missed_rewrite;
     r.checks = checks.failures;
     for (on, flag) in [
         (checks.needless_gaps, "needless_gaps"),
@@ -237,10 +259,13 @@ fn run_turn2(backend: &dyn Backend, case: &Case, cfg: &Config, gap: &Gap) -> Tur
     turn2_case.clarifications.push(Clarification {
         label: gap.label.clone(),
         answer: answer.clone(),
+        evidence: false,
     });
     match backend.complete(&rewrite_payload(&cfg.model, &turn2_case)) {
         Ok(out) => {
-            let (rewrite, gaps) = prompt::split_gaps(&out.text);
+            let reply = prompt::split_reply(&out.text);
+            let rewrite = reply.text;
+            let gaps = reply.gaps;
             let answer_trimmed = answer.trim().to_lowercase();
             let answer_integrated =
                 !answer_trimmed.is_empty() && rewrite.to_lowercase().contains(&answer_trimmed);
@@ -413,6 +438,8 @@ pub fn run_case(backend: &dyn Backend, case: &Case, cfg: &Config) -> CaseResult 
                     agg.verify_violations.push(v.clone());
                 }
             }
+            agg.needless_rewrite |= t.needless_rewrite;
+            agg.missed_rewrite |= t.missed_rewrite;
             match t.status {
                 Status::Ok => any_ok = true,
                 Status::Unjudged => any_unjudged = true,
@@ -449,12 +476,13 @@ pub fn run_case(backend: &dyn Backend, case: &Case, cfg: &Config) -> CaseResult 
         ) && r.status != Status::Error
             && !r.rewrite.trim().is_empty()
         {
+            let attached = compose::attach(&r.rewrite, &case.clarifications);
             r.downstream = Some(run_downstream(
                 backend,
                 downstream_model,
                 &cfg.judge,
                 &case.text,
-                &r.rewrite,
+                &attached,
             ));
         }
     }
@@ -968,5 +996,65 @@ pub mod tests {
             ..Default::default()
         });
         assert!(md.contains("Downstream win rate: 75% (1W / 1T / 0L over 2 cases)"));
+    }
+
+    #[test]
+    fn split_reply_assumptions_and_downstream_attached_evidence() {
+        let ev_text = "line 1\n  indented\n```rs\nfn main() {}\n```";
+        let c = case(&format!(
+            r#"{{"id":"ev-ds","text":"fix the crash","profile":"coding","mode":"clarify","clarifications":[{{"label":"Crash log","answer":{},"evidence":true}}]}}"#,
+            serde_json::to_string(ev_text).unwrap()
+        ));
+        let seen_ds = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_ds_clone = std::sync::Arc::clone(&seen_ds);
+        let backend = ScriptedBackend::new(move |body| {
+            if body["stream"] == true {
+                return Ok(Completion {
+                    text: "Fix the crash described in the attached log.\n<<<GAPS>>>\nAssumed | Keep existing API shape"
+                        .into(),
+                    cost: Some(0.001),
+                    ..Default::default()
+                });
+            }
+            if body["model"] == "ds-model" {
+                let prompt = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                seen_ds_clone.lock().unwrap().push(prompt);
+                return Ok(Completion {
+                    text: "Downstream reply".into(),
+                    cost: Some(0.001),
+                    ..Default::default()
+                });
+            }
+            let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+            if sys.contains("Response A and Response B") {
+                return Ok(Completion {
+                    text: r#"{"winner":"tie","reason":"Equal."}"#.into(),
+                    cost: Some(0.001),
+                    ..Default::default()
+                });
+            }
+            Ok(Completion {
+                text: r#"{"score":2}"#.into(),
+                cost: Some(0.001),
+                ..Default::default()
+            })
+        });
+        let mut c_cfg = cfg();
+        c_cfg.downstream = Some("ds-model".into());
+        let r = run_case(&backend, &c, &c_cfg);
+        assert_eq!(r.rewrite, "Fix the crash described in the attached log.");
+        assert_eq!(r.output_chars, r.rewrite.chars().count());
+        assert_eq!(r.assumptions, vec!["Keep existing API shape"]);
+        assert_eq!(r.change, Some(Change::Full));
+        let expected_attached = compose::attach(&r.rewrite, &c.clarifications);
+        let seen = seen_ds.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], "fix the crash");
+        assert_eq!(seen[1], expected_attached);
+        assert!(seen[1].contains("Crash log"));
+        assert!(r.downstream.is_some());
     }
 }

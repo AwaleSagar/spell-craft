@@ -6,11 +6,11 @@
 use crate::credentials;
 use crate::desktop::Desktop;
 use crate::openrouter::{Credits, OpenRouter};
-use crate::preferences::{check_model, check_note, Preferences, Prefs};
+use crate::preferences::{check_model, check_note, today_utc, Preferences, Prefs};
 use crate::session::{parse_name, Action, Effect, Rewrites, Trigger, View};
 use crate::ui::{self, MAIN, POPUP};
-use serde::Serialize;
-use spellcraft_core::prompt::Profile;
+use serde::{Deserialize, Serialize};
+use spellcraft_core::prompt::{DataPolicy, Profile};
 use std::sync::Arc;
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
@@ -43,10 +43,15 @@ pub struct Settings {
     registered: bool,
     /// The saved direct-replace shortcut is registered.
     replace_registered: bool,
+    /// Current day as days since 1970-01-01 UTC.
+    today: u32,
 }
 
 fn current(app: &AppHandle, state: &AppState) -> Settings {
-    let prefs = state.prefs.get();
+    let mut prefs = state.prefs.get();
+    if prefs.active_project_entry().is_none() {
+        prefs.active_project.clear();
+    }
     let shortcuts = app.global_shortcut();
     let registered = shortcuts.is_registered(prefs.shortcut.as_str());
     let replace_registered = !same(&prefs.shortcut, &prefs.replace_shortcut)
@@ -60,6 +65,7 @@ fn current(app: &AppHandle, state: &AppState) -> Settings {
         login: app.autolaunch().is_enabled().unwrap_or(false),
         registered,
         replace_registered,
+        today: today_utc(),
     }
 }
 
@@ -118,6 +124,13 @@ fn record(app: &AppHandle, prefs: &Preferences, value: String, direct: bool) -> 
     )
 }
 
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+struct ProjectDraft {
+    id: String,
+    name: String,
+    notes: String,
+}
+
 /// A change from the Settings window.
 #[derive(Debug, PartialEq)]
 enum PreferenceChange {
@@ -136,6 +149,12 @@ enum PreferenceChange {
     Spellbook(String),
     Forget(String),
     Note(Profile, String),
+    ProjectAdd(String),
+    ProjectSave(ProjectDraft),
+    ProjectReviewed(String),
+    ProjectRemove(String),
+    ProjectUse(String),
+    DataPolicy(DataPolicy),
 }
 
 impl PreferenceChange {
@@ -156,6 +175,16 @@ impl PreferenceChange {
             "credits" => Self::Credits(on),
             "spellbook" => Self::Spellbook(value),
             "forget" => Self::Forget(value),
+            "project.add" => Self::ProjectAdd(value),
+            "project.save" => Self::ProjectSave(
+                serde_json::from_str(&value).map_err(|_| "Invalid project data.")?,
+            ),
+            "project.reviewed" => Self::ProjectReviewed(value),
+            "project.remove" => Self::ProjectRemove(value),
+            "project.use" => Self::ProjectUse(value),
+            "data_policy" => Self::DataPolicy(
+                parse_name::<DataPolicy>(&value).ok_or("Unknown privacy setting.")?,
+            ),
             _ => match action.strip_prefix("note.").and_then(parse_name::<Profile>) {
                 Some(profile) => Self::Note(profile, value),
                 None => return Err("Unknown setting.".into()),
@@ -263,6 +292,27 @@ pub fn configure(
                 Ok(())
             })?
         }
+        PreferenceChange::ProjectAdd(name) => {
+            let today = today_utc();
+            prefs.update(|p| p.add_project(&name, today))?
+        }
+        PreferenceChange::ProjectSave(draft) => {
+            let today = today_utc();
+            prefs.update(|p| p.save_project(&draft.id, &draft.name, draft.notes, today))?
+        }
+        PreferenceChange::ProjectReviewed(id) => {
+            let today = today_utc();
+            prefs.update(|p| p.mark_project_reviewed(&id, today))?
+        }
+        PreferenceChange::ProjectRemove(id) => prefs.update(|p| {
+            p.remove_project(&id);
+            Ok(())
+        })?,
+        PreferenceChange::ProjectUse(id) => prefs.update(|p| p.use_project(&id))?,
+        PreferenceChange::DataPolicy(policy) => prefs.update(|p| {
+            p.data_policy = policy;
+            Ok(())
+        })?,
     }
     Ok(current(&app, &state))
 }
@@ -357,6 +407,47 @@ mod tests {
         assert!(!same("Control+Shift+U", "Control+Shift+E"));
         assert!(p("note.robot", "x").is_err());
         assert_eq!(p("connected", "true"), Err("Unknown setting.".into()));
+        assert_eq!(
+            p("project.add", "Spellcraft"),
+            Ok(PreferenceChange::ProjectAdd("Spellcraft".into()))
+        );
+        assert_eq!(
+            p(
+                "project.save",
+                r#"{"id":"p-1","name":"App","notes":"Rust"}"#
+            ),
+            Ok(PreferenceChange::ProjectSave(ProjectDraft {
+                id: "p-1".into(),
+                name: "App".into(),
+                notes: "Rust".into(),
+            }))
+        );
+        assert!(p("project.save", r#"{"id":"p-1"}"#).is_err());
+        assert_eq!(
+            p("project.reviewed", "p-1"),
+            Ok(PreferenceChange::ProjectReviewed("p-1".into()))
+        );
+        assert_eq!(
+            p("project.remove", "p-1"),
+            Ok(PreferenceChange::ProjectRemove("p-1".into()))
+        );
+        assert_eq!(
+            p("project.use", ""),
+            Ok(PreferenceChange::ProjectUse("".into()))
+        );
+        assert_eq!(
+            p("data_policy", "zero_retention"),
+            Ok(PreferenceChange::DataPolicy(DataPolicy::ZeroRetention))
+        );
+        assert_eq!(
+            p("data_policy", "no_collection"),
+            Ok(PreferenceChange::DataPolicy(DataPolicy::NoCollection))
+        );
+        assert_eq!(
+            p("data_policy", "any"),
+            Ok(PreferenceChange::DataPolicy(DataPolicy::Any))
+        );
+        assert!(p("data_policy", "loose").is_err());
     }
 
     /// The TypeScript types in `src/bindings/` must match the Rust types the

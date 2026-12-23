@@ -198,7 +198,8 @@ export function analyzeDraft(
     if (mode === "polish" && IMAGE_FILLER.test(text)) {
       return {
         kind: "mode",
-        message: "Image prompt — Spec mode formats visual details better.",
+        message:
+          "Spec mode writes one detailed visual description, without labeled sections (aspect ratio only if given).",
         action: { label: "Use Spec", mode: "spec" },
       };
     }
