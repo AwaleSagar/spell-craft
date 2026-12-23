@@ -34,7 +34,7 @@ Download the installer for your computer and `SHA256SUMS` from the same release.
 ### macOS
 
 1. On Apple silicon, open the `_arm64.dmg` download and drag **Spellcraft** to **Applications**.
-2. Open it. The build isn't notarized, so if macOS blocks it, go to **System Settings › Privacy & Security** and choose **Open Anyway**.
+2. Open it and confirm that you want to open an app downloaded from the internet. Releases after 0.3.0 are notarized by Apple. Version 0.3.0 isn't, so if macOS blocks it, go to **System Settings › Privacy & Security** and choose **Open Anyway**.
 3. Choose **Add API Key…** and paste your OpenRouter key. It's stored in your Keychain.
 4. Choose **Grant Access…** and give Spellcraft access to other apps. You do this once, and it then works across your Mac.
    - **macOS 27.3 or later:** under **System & App Protection Override**, click **+** and add Spellcraft. Click **Override System Protections**, not **Choose Apps**, and confirm each step. [Why macOS words it this way](#troubleshooting).
@@ -119,6 +119,15 @@ Open **Settings…** from the menu bar or tray to:
 - Manage saved **Projects** in the **Spellbook** section
 - Choose a **Provider privacy** setting for OpenRouter routing (defaults to denying data collection; can require zero data retention or allow any provider)
 
+## Updates
+
+Choose **Check for Updates…** from the menu bar or tray, or open **Settings**. Spellcraft also looks once a day and changes that menu item to **Update to…** when a new version is out. You can turn this off with **Check automatically**.
+
+- **macOS:** Spellcraft downloads the update, checks its signature and installs it when you choose **Install Update**. Restart to start using it.
+- **Windows:** Spellcraft opens the download page. A copy from the Microsoft Store is updated by the Store.
+
+**About Spellcraft** shows your version and links to release notes, privacy and support. **Copy Version Info** gives you the details to include in a bug report. Version 0.3.0 and earlier can't check for updates, so install the next version yourself.
+
 ## Privacy
 
 - A rewrite sends the draft, instructions, relevant Spellbook notes and clarifying answers to OpenRouter. Changing modes or destinations and applying answers can start another paid request. **Retry** and **Fix** can also send the previous attempt. Selecting text alone sends nothing.
@@ -126,6 +135,7 @@ Open **Settings…** from the menu bar or tray to:
 - **Provider privacy** defaults to denying provider data collection via OpenRouter. You can switch to zero data retention or allow any provider in Settings. If no provider for the selected model meets your setting, Spellcraft shows an error and never falls back to a looser policy.
 - The app name and web address are used on your device to pick a destination. They are never sent.
 - Your key stays in the macOS Keychain or Windows Credential Manager.
+- **Check for Updates** downloads a small file from GitHub, which sees your IP address as with any download. It sends nothing about you or your text. Turn off **Check automatically** in Settings to check only when you ask.
 - There's no prompt history, account or analytics. A local log records errors, never your text or key:
   - macOS: `~/Library/Logs/com.spellcraft.desktop/`
   - Windows: `%LOCALAPPDATA%\com.spellcraft.desktop\logs\`
@@ -152,7 +162,7 @@ Another app may already use it. Record a different one in Settings. If you're ru
 It needs Accessibility access. Some apps don't report selections, but the shortcut may still work in them.
 
 **macOS asks for Accessibility access again after an update.**
-macOS ties the grant to the app's signature. Version 0.2.0 was ad hoc signed, so updating from it needs access once more. From 0.3.0, releases are signed with a certificate, and the grant carries over while that certificate stays the same. Spellcraft asks again whenever macOS drops it. The switch may still look on. If so, select Spellcraft in the Accessibility list, remove it with **−**, then add it again with **+**. Local builds are ad hoc signed unless you [sign them with a certificate](CONTRIBUTING.md#keep-accessibility-access-between-builds).
+macOS ties the grant to the app's signature. Version 0.2.0 was ad hoc signed, so updating from it needs access once more. Releases after 0.3.0 use a new certificate, so updating from 0.3.0 or earlier needs access once more. After that, the grant carries over while the certificate stays the same. Spellcraft asks again whenever macOS drops it. The switch may still look on. If so, select Spellcraft in the Accessibility list, remove it with **−**, then add it again with **+**. Local builds are ad hoc signed unless you [sign them with a certificate](CONTRIBUTING.md#keep-accessibility-access-between-builds).
 
 **macOS asks me to choose apps, or warns about overriding protections.**
 From macOS 27.3, macOS shows this sheet when you add an app like Spellcraft. Spellcraft can't hide it or answer it. **Choose Apps** limits Spellcraft to the apps you pick. **Override System Protections** covers every app. The warning is serious: macOS has no smaller permission that covers every app, so this one would also let an app read your data and keystrokes. Spellcraft uses it only to read the text you ask it to rewrite, write the rewrite back and, if you turn on the floating button, notice selections. If you'd rather limit it, choose your apps. Spellcraft then works in those and leaves the rest alone. To change from chosen apps to every app, remove Spellcraft with **−** and add it again. Apps you allowed before updating to 27.3 keep their access, so they never show this sheet.

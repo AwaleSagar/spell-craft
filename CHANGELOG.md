@@ -8,6 +8,8 @@ for published downloads and [the release guide](docs/releasing.md) for the proce
 
 ### Added
 
+- **Check for Updates** in the menu bar, tray and Settings. On macOS, Spellcraft installs a signed update when you choose to. On Windows it opens the download page or the Microsoft Store. An automatic check runs once a day and can be turned off.
+- **About Spellcraft** with your version, links to release notes, privacy and support, and **Copy Version Info** for bug reports.
 - Paste missing evidence (such as error output or failing tests) when rewriting Coding requests in Clarify or Spec mode. Evidence is attached word for word below the rewrite on Copy and Replace, and recognized credentials in pasted evidence stay masked everywhere.
 - Listed assumptions under the rewrite (**Assumed: …**) that you can remove to leave the point open and rewrite, or restore later.
 - Saved project notes (up to 20 projects) in Settings with a popup switcher when at least one project exists, plus a review date and a reminder after 90 days. Global, project and destination notes can all be sent together.
@@ -18,6 +20,7 @@ for published downloads and [the release guide](docs/releasing.md) for the proce
 
 - Right-sized rewriting: in Clarify for AI destinations and in Polish everywhere, Spellcraft can return a clear draft unchanged (**Looks good. No changes needed.** with **Copy** and **Rewrite anyway**) or mark small edits with a **Light edit** label. In Replace Instantly, an unchanged draft leaves your clipboard and selection untouched.
 - Mode and destination rules no longer contradict each other on Coding + Polish/Shorten and Image + Spec/Shorten. Image + Spec now asks for one visual description instead of labeled brief sections.
+- Mac releases are signed with a Developer ID certificate and notarized by Apple, so they open without **Open Anyway**. Updating from 0.3.0 or earlier needs Accessibility access once more because the certificate changed, and macOS may ask to let Spellcraft use your saved OpenRouter key.
 
 ## [0.3.0] - 2026-12-23
 

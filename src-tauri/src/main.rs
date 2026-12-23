@@ -13,6 +13,7 @@ mod openrouter;
 mod preferences;
 mod session;
 mod ui;
+mod updates;
 
 // The one place the platform is chosen. Each adapter implements `desktop::Desktop`.
 #[cfg(target_os = "macos")]
@@ -77,7 +78,10 @@ fn main() {
         publish,
     ));
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         // A second launch focuses Settings in the running copy instead of
         // starting another that cannot register the shortcut.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -99,6 +103,7 @@ fn main() {
             rewrites: rewrites.clone(),
             openrouter,
         })
+        .manage(updates::Updates::default())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .arg("--login")
@@ -137,6 +142,8 @@ fn main() {
             commands::manual,
             commands::hide_settings,
             commands::accent_colors,
+            commands::about,
+            commands::about_action,
         ])
         .setup(move |app| {
             let a = app.handle();
@@ -180,8 +187,15 @@ fn main() {
             let new = MenuItem::with_id(a, "new", native::NEW_PROMPT_LABEL, true, None::<&str>)?;
             let settings = MenuItem::with_id(a, "settings", "Settings…", true, None::<&str>)?;
             let quit = MenuItem::with_id(a, "quit", "Quit Spellcraft", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(a)?;
-            let menu = Menu::with_items(a, &[&new, &settings, &sep, &quit])?;
+            let about = MenuItem::with_id(a, "about", "About Spellcraft", true, None::<&str>)?;
+            let update =
+                MenuItem::with_id(a, "update", native::CHECK_UPDATES_LABEL, true, None::<&str>)?;
+            let line = || PredefinedMenuItem::separator(a);
+            let menu = Menu::with_items(
+                a,
+                &[&new, &settings, &line()?, &about, &update, &line()?, &quit],
+            )?;
+            updates::setup(a, update);
             desktop
                 .tray_icon(TrayIconBuilder::new())?
                 .tooltip("Spellcraft")
@@ -189,6 +203,8 @@ fn main() {
                 .on_menu_event(|app, e| match e.id().as_ref() {
                     "new" => ui::open_popup(app, Trigger::Manual),
                     "settings" => ui::show_settings(app),
+                    "about" => updates::show_about(app),
+                    "update" => updates::from_menu(app),
                     "quit" => app.exit(0),
                     _ => (),
                 })

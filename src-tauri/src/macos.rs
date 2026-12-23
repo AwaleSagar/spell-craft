@@ -11,6 +11,14 @@ use tauri::{tray::TrayIconBuilder, AppHandle, WebviewWindow, Wry};
 pub const DEFAULT_SHORTCUT: &str = "Command+Shift+E";
 pub const DEFAULT_REPLACE_SHORTCUT: &str = "Command+Shift+U";
 pub const NEW_PROMPT_LABEL: &str = "New Prompt…";
+pub const CHECK_UPDATES_LABEL: &str = "Check for Updates…";
+pub const RESTART_LABEL: &str = "Restart to Update…";
+pub fn update_label(version: &str) -> String {
+    format!("Update to {version}…")
+}
+
+const ACCESS_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 extern "C" {
     fn sc_setup(trigger: extern "C" fn(), lost: extern "C" fn(), granted: extern "C" fn());
@@ -36,7 +44,7 @@ extern "C" {
     fn sc_confirm_remove_key() -> bool;
     fn sc_store_key(key: *const c_char) -> bool;
     fn sc_delete_key() -> bool;
-    fn sc_link(key: bool);
+    fn sc_open_url(url: *const c_char);
     fn free(ptr: *mut c_void);
 }
 
@@ -118,10 +126,8 @@ impl Desktop for Mac {
         }
     }
     fn open_access_settings(&self) {
-        unsafe {
-            sc_link(false);
-            sc_watch_trust()
-        }
+        self.open_url(ACCESS_SETTINGS);
+        unsafe { sc_watch_trust() }
     }
     fn supports_floating(&self) -> bool {
         true
@@ -146,8 +152,10 @@ impl Desktop for Mac {
         crate::ui::check("hide the popup", popup.hide());
         unsafe { sc_return_focus() }
     }
-    fn open_key_page(&self) {
-        unsafe { sc_link(true) }
+    fn open_url(&self, url: &str) {
+        if let Ok(url) = CString::new(url) {
+            unsafe { sc_open_url(url.as_ptr()) }
+        }
     }
     fn has_key(&self) -> bool {
         unsafe { sc_has_key() }

@@ -132,6 +132,8 @@ pub struct Prefs {
     /// OpenRouter provider data handling requirement.
     #[serde(default)]
     pub data_policy: DataPolicy,
+    /// Look for a new version once a day.
+    pub update_checks: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -152,6 +154,7 @@ impl Default for Prefs {
             projects: Vec::new(),
             active_project: String::new(),
             data_policy: DataPolicy::NoCollection,
+            update_checks: true,
         }
     }
 }
@@ -509,6 +512,7 @@ mod tests {
             "projects",
             "active_project",
             "data_policy",
+            "update_checks",
         ];
         assert_eq!(p.as_object().unwrap().len(), keys.len());
         for k in keys {

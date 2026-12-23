@@ -3,6 +3,7 @@
 // (`UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml`).
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { About } from "./bindings/About";
 import type { Change } from "./bindings/Change";
 import type { Clarification } from "./bindings/Clarification";
 import type { Credits } from "./bindings/Credits";
@@ -14,11 +15,13 @@ import type { Project } from "./bindings/Project";
 import type { ProjectChoice } from "./bindings/ProjectChoice";
 import type { Settings } from "./bindings/Settings";
 import type { StreamPhase } from "./bindings/StreamPhase";
+import type { Update } from "./bindings/Update";
 import type { View } from "./bindings/View";
 import type { Violation } from "./bindings/Violation";
 import { isMode, isProfile } from "./domain";
 
 export type {
+  About,
   Change,
   Clarification,
   Credits,
@@ -30,6 +33,7 @@ export type {
   ProjectChoice,
   Settings,
   StreamPhase,
+  Update,
   View,
   Violation,
 };
@@ -48,6 +52,7 @@ export type SettingAction =
   | "finish"
   | "gaps"
   | "credits"
+  | "update_checks"
   | "data_policy"
   | "spellbook"
   | "forget"
@@ -57,6 +62,19 @@ export type SettingAction =
   | "project.remove"
   | "project.use"
   | `note.${Exclude<Profile, "general">}`;
+
+/** The About page's buttons and links (`about_action` in commands.rs). */
+export type AboutAction =
+  | "check"
+  | "install"
+  | "restart"
+  | "store"
+  | "copy"
+  | "website"
+  | "notes"
+  | "update_notes"
+  | "privacy"
+  | "support";
 
 /** What the popup can ask for (`Action` in session.rs). */
 export type PopupAction =
@@ -130,6 +148,9 @@ export const getCredits = () => invoke<Credits>("credits");
 export const getStatus = () => invoke<View>("status").then(decodeView);
 export const act = (id: number | undefined, action: PopupAction, value = "") =>
   invoke<void>("act", { action, id, value });
+export const getAbout = () => invoke<About>("about");
+export const aboutAction = (action: AboutAction) =>
+  invoke<void>("about_action", { action });
 export const newPrompt = () => invoke<void>("manual");
 export const accentColors = () =>
   invoke<[string, string] | null>("accent_colors");
@@ -140,3 +161,9 @@ export const onRewrite = (handler: (v: View) => void): Promise<UnlistenFn> =>
 /** The Settings window was shown again. */
 export const onRefresh = (handler: () => void): Promise<UnlistenFn> =>
   listen("refresh", handler);
+/** The menu's About item was chosen. */
+export const onAbout = (handler: () => void): Promise<UnlistenFn> =>
+  listen("about", handler);
+/** An update check or install moved on. */
+export const onUpdate = (handler: (u: Update) => void): Promise<UnlistenFn> =>
+  listen<Update>("update", (e) => handler(e.payload));

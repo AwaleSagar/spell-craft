@@ -91,3 +91,13 @@ c2c134805ee5be9e2b890531195099bd9ba7a449594ba53af6365be445c82414
 - Direct launch in the signed-in Windows desktop succeeded. The process stayed responsive, started WebView2, showed Settings and the model picker, and received the global shortcut. A separate scheduled PowerShell launcher had been blocked with 0x800700E1. The app and Start menu shortcut require no launcher script. No security settings were disabled.
 - Before signing, a Windows test with the user's key captured the selected sample, streamed a live rewrite from OpenRouter and copied it to the clipboard. A follow-up Windows build with a local response verified Retry, replacement between markers, changed-selection protection, manual submission and Escape. The signed build's automated check timed out before Retry and Replace. Those two actions remain unconfirmed end to end on the signed package.
 - 30 Rust tests passed on Windows, including native edit-control selection, read-only and password checks. 28 Rust tests passed on macOS and 12 Playwright tests passed with the simulated bridge. Clippy passed on both targets. Launch at login and direct replacement in third-party editors were not tested.
+
+## Updates, About and complete requests on 23 December 2026
+
+An isolated copy of the app, with its own identifier and a local stand-in for OpenRouter, ran in the signed-in desktop session on Windows 11 (build 26300). Scripts drove its real windows and passed every check:
+
+- the automatic check, the renamed tray item, up-to-date and failed checks, and the off switch after a restart
+- **About Spellcraft**, the version details, and opening a link in the default browser
+- project notes, pasted evidence, masked secrets, rejected assumptions, unchanged drafts and provider privacy
+
+79 Rust tests also passed there. The only failure compares generated files in the source tree, which wasn't on that PC. Clicking the tray menu by hand, writing version details to the clipboard, the browser tests above and a Microsoft Store package were not covered by this run.

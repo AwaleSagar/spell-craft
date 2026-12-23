@@ -15,19 +15,24 @@ import {
   MessageCircleQuestionMark,
   MousePointer2,
   Power,
+  RefreshCw,
   Replace,
   ShieldCheck,
   X,
 } from "lucide-react";
 import logo from "./mark.svg";
+import { AboutPage, AboutRow, UpdateRow, useAbout } from "./about";
 import { Row, Toggle, Wordmark } from "./components";
 import { isProfile, models, profileNames } from "./domain";
 import {
+  aboutAction,
   configure as save,
   getCredits,
   getSettings,
   newPrompt,
+  onAbout,
   onRefresh,
+  type AboutAction,
   type Credits,
   type DataPolicy,
   type Project,
@@ -543,6 +548,16 @@ export function Preferences() {
   // Remounts the credits row when the key changes, so it shows the new key's
   // balance (or nothing, if showing credits is off).
   const [keyChanges, keyChanged] = useState(0);
+  const about = useAbout();
+  const [showAbout, setShowAbout] = useState(false);
+  useEffect(() => {
+    const unlisten = onAbout(() => setShowAbout(true));
+    return () => void unlisten.then((f) => f());
+  }, []);
+  const act = (action: AboutAction) => {
+    fail("");
+    aboutAction(action).catch((e) => fail(String(e)));
+  };
   useEffect(() => {
     const refresh = () => {
       getSettings()
@@ -585,6 +600,30 @@ export function Preferences() {
       <main className="waiting">
         <Wordmark />
         {error || "Opening…"}
+      </main>
+    );
+  if (about && showAbout)
+    return (
+      <main className="preferences">
+        <header data-tauri-drag-region />
+        <div className="form">
+          <AboutPage about={about} act={act} />
+        </div>
+        <footer>
+          <span className="note danger" role="alert">
+            {error}
+          </span>
+          <button
+            autoFocus
+            className="push"
+            onClick={() => {
+              fail("");
+              setShowAbout(false);
+            }}
+          >
+            Done
+          </button>
+        </footer>
       </main>
     );
   const key = (
@@ -873,6 +912,32 @@ export function Preferences() {
             </section>
             <Spellbook settings={s} configure={configure} />
             <Destinations settings={s} configure={configure} />
+            {about && (
+              <section>
+                <h2 className="group-title">
+                  {windows ? "Updates and about" : "Updates and About"}
+                </h2>
+                <div className="group">
+                  <UpdateRow about={about} act={act} />
+                  {!about.store && (
+                    <Row
+                      icon={RefreshCw}
+                      title="Check automatically"
+                      desc="Asks GitHub for the latest version once a day. Nothing installs until you choose."
+                    >
+                      <Toggle
+                        label="Check for updates automatically"
+                        checked={s.update_checks}
+                        toggle={() =>
+                          configure("update_checks", String(!s.update_checks))
+                        }
+                      />
+                    </Row>
+                  )}
+                  <AboutRow about={about} show={() => setShowAbout(true)} />
+                </div>
+              </section>
+            )}
           </>
         )}
       </div>

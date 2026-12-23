@@ -50,8 +50,15 @@
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "requireSignedVersion": true
+    }
+  },
   "bundle": {
     "active": true,
+    "copyright": "© 2026 Sagar Awale",
     "targets": ["app"],
     "icon": ["icons/icon.icns", "icons/icon.png"],
     "macOS": {

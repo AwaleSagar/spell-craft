@@ -17,6 +17,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Security::Credentials::*,
+        Storage::Packaging::Appx::GetCurrentPackageFullName,
         System::Threading::*,
         UI::{
             Accessibility::{SetWinEventHook, HWINEVENTHOOK},
@@ -36,6 +37,11 @@ mod uia;
 pub const DEFAULT_SHORTCUT: &str = "Control+Shift+E";
 pub const DEFAULT_REPLACE_SHORTCUT: &str = "Control+Shift+U";
 pub const NEW_PROMPT_LABEL: &str = "New prompt…";
+pub const CHECK_UPDATES_LABEL: &str = "Check for updates…";
+pub const RESTART_LABEL: &str = "Restart to update…";
+pub fn update_label(version: &str) -> String {
+    format!("Update to {version}…")
+}
 
 // Dialogs need an owner window and the clipboard needs our popup's handle.
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -77,8 +83,11 @@ impl Desktop for Win {
     fn accent_colors(&self) -> Option<[String; 2]> {
         accent_colors()
     }
-    fn open_key_page(&self) {
-        open_key_page()
+    fn open_url(&self, url: &str) {
+        open_url(url)
+    }
+    fn store_page(&self) -> Option<&'static str> {
+        packaged().then_some("ms-windows-store://pdp/?productid=9NRT9B00J5TC")
     }
     fn has_key(&self) -> bool {
         read_key().is_some()
@@ -135,12 +144,19 @@ fn owner() -> HWND {
         .and_then(|w| w.hwnd().ok())
         .map_or(null_mut(), |h| h.0)
 }
-fn open_key_page() {
+/// Whether this copy runs from an MSIX package, which only the Store distributes.
+fn packaged() -> bool {
+    let mut len = 0;
+    unsafe { GetCurrentPackageFullName(&mut len, null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+}
+
+fn open_url(url: &str) {
+    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
     unsafe {
         ShellExecuteW(
             owner(),
             w!("open"),
-            w!("https://openrouter.ai/settings/keys"),
+            url.as_ptr(),
             null(),
             null(),
             SW_SHOWNORMAL,

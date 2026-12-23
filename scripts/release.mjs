@@ -13,7 +13,10 @@ const tag = `v${version}`;
 const dir = join("release", tag);
 const dmg = `Spellcraft_${version}_arm64.dmg`;
 const exe = `Spellcraft_${version}_x64-setup.exe`;
-const assets = [dmg, exe, "SHA256SUMS"];
+// What Check for Updates reads (see FEED in src-tauri/src/updates.rs) and installs.
+const feed = "latest.json";
+const update = `Spellcraft_${version}_arm64.app.tar.gz`;
+const assets = [dmg, exe, "SHA256SUMS", update, feed];
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const run = (cmd, ...args) =>
   execFileSync(cmd, args, { encoding: "utf8" }).trim();
@@ -81,7 +84,46 @@ function checksums() {
     .join("");
 }
 
+// Public Mac downloads need a Developer ID signature and Apple's notarization.
+function checkMacInstaller(file) {
+  run("codesign", "--verify", "--strict", file);
+  run("xcrun", "stapler", "validate", file);
+  run(
+    "spctl",
+    "--assess",
+    "--type",
+    "open",
+    "--context",
+    "context:primary-signature",
+    file,
+  );
+}
+
+// A minisign key or signature is base64 text whose second line holds the key's ID.
+function keyId(encoded) {
+  const line = Buffer.from(encoded, "base64").toString().split("\n")[1] ?? "";
+  const id = Buffer.from(line, "base64").subarray(2, 10).toString("hex");
+  assert.equal(id.length, 16, "Not an update key or signature");
+  return id;
+}
+
+function updateFeed(signature) {
+  assert.equal(
+    keyId(signature),
+    keyId(json("src-tauri/tauri.conf.json").plugins.updater.pubkey),
+    "The update was signed with a different key from the one in the app",
+  );
+  const url = `https://github.com/AwaleSagar/spell-craft/releases/download/${tag}/${update}`;
+  const platforms = { "darwin-aarch64": { signature, url } };
+  return JSON.stringify({ version, platforms }, null, 2) + "\n";
+}
+
 function prepare(notes) {
+  assert.match(
+    process.env.APPLE_SIGNING_IDENTITY ?? "",
+    /^Developer ID Application: /,
+    "Set APPLE_SIGNING_IDENTITY to your Developer ID Application certificate",
+  );
   const commit = cleanCommit();
   assert.equal(run("uname", "-m"), "arm64", "Use an Apple silicon Mac");
   for (const script of ["package", "package:windows"]) {
@@ -98,6 +140,10 @@ function prepare(notes) {
     `${target}/x86_64-pc-windows-gnu/release/bundle/nsis/${exe}`,
     join(dir, exe),
   );
+  checkMacInstaller(join(dir, dmg));
+  const archive = `${target}/release/bundle/macos/Spellcraft.app.tar.gz`;
+  copyFileSync(archive, join(dir, update));
+  writeFileSync(join(dir, feed), updateFeed(read(`${archive}.sig`).trim()));
   writeFileSync(join(dir, "SHA256SUMS"), checksums());
   writeFileSync(join(dir, "notes.md"), notes);
   writeFileSync(join(dir, "commit.txt"), commit + "\n");
@@ -113,6 +159,9 @@ function checkStaging(notes) {
     checksums(),
     "Installer checksum mismatch",
   );
+  checkMacInstaller(join(dir, dmg));
+  const { signature } = json(join(dir, feed)).platforms["darwin-aarch64"];
+  assert.equal(read(join(dir, feed)), updateFeed(signature));
   return commit;
 }
 
@@ -184,7 +233,7 @@ function verifyDraft(commit, notes) {
     );
   }
   console.log(
-    `Verified draft ${tag} at ${commit} and all three uploaded assets.`,
+    `Verified draft ${tag} at ${commit} and all ${assets.length} uploaded assets.`,
   );
 }
 

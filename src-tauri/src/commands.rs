@@ -9,6 +9,7 @@ use crate::openrouter::{Credits, OpenRouter};
 use crate::preferences::{check_model, check_note, today_utc, Preferences, Prefs};
 use crate::session::{parse_name, Action, Effect, Rewrites, Trigger, View};
 use crate::ui::{self, MAIN, POPUP};
+use crate::updates::{self, About};
 use serde::{Deserialize, Serialize};
 use spellcraft_core::prompt::{DataPolicy, Profile};
 use std::sync::Arc;
@@ -155,6 +156,7 @@ enum PreferenceChange {
     ProjectRemove(String),
     ProjectUse(String),
     DataPolicy(DataPolicy),
+    UpdateChecks(bool),
 }
 
 impl PreferenceChange {
@@ -173,6 +175,7 @@ impl PreferenceChange {
             "finish" => Self::Finish,
             "gaps" => Self::Gaps(on),
             "credits" => Self::Credits(on),
+            "update_checks" => Self::UpdateChecks(on),
             "spellbook" => Self::Spellbook(value),
             "forget" => Self::Forget(value),
             "project.add" => Self::ProjectAdd(value),
@@ -313,6 +316,10 @@ pub fn configure(
             p.data_policy = policy;
             Ok(())
         })?,
+        PreferenceChange::UpdateChecks(on) => prefs.update(|p| {
+            p.update_checks = on;
+            Ok(())
+        })?,
     }
     Ok(current(&app, &state))
 }
@@ -378,6 +385,53 @@ pub fn hide_settings(window: WebviewWindow, app: AppHandle) -> Result<(), String
     Ok(())
 }
 
+const NOT_ABOUT: &str = "Open About in Settings to do that.";
+
+#[tauri::command]
+pub fn about(window: WebviewWindow, app: AppHandle) -> Result<About, String> {
+    if window.label() != MAIN {
+        return Err(NOT_ABOUT.into());
+    }
+    Ok(updates::about(&app))
+}
+
+/// The About page's buttons and links. Progress arrives as `update` events.
+#[tauri::command]
+pub fn about_action(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+    action: String,
+) -> Result<(), String> {
+    if window.label() != MAIN {
+        return Err(NOT_ABOUT.into());
+    }
+    match action.as_str() {
+        "check" => {
+            tauri::async_runtime::spawn(updates::check(app, true));
+        }
+        "install" => {
+            tauri::async_runtime::spawn(updates::install(app));
+        }
+        "restart" => {
+            log::info!("Restarting to finish the update");
+            app.request_restart()
+        }
+        "store" => {
+            if let Some(page) = state.desktop.store_page() {
+                state.desktop.open_url(page)
+            }
+        }
+        "copy" => {
+            if !state.desktop.copy(&updates::version_info(&app)) {
+                return Err("Couldn’t copy the version information.".into());
+            }
+        }
+        link => updates::open_link(&app, link)?,
+    }
+    Ok(())
+}
+
 /// The user's accent shades, on platforms that have them; null elsewhere.
 #[tauri::command]
 pub fn accent_colors(state: State<AppState>) -> Option<[String; 2]> {
@@ -394,6 +448,10 @@ mod tests {
         let p = |a: &str, v: &str| PreferenceChange::parse(a, v.into());
         assert_eq!(p("gaps", "false"), Ok(PreferenceChange::Gaps(false)));
         assert_eq!(p("login", "true"), Ok(PreferenceChange::Login(true)));
+        assert_eq!(
+            p("update_checks", "false"),
+            Ok(PreferenceChange::UpdateChecks(false))
+        );
         assert_eq!(
             p("note.coding", "Rust"),
             Ok(PreferenceChange::Note(Profile::Coding, "Rust".into()))
@@ -459,6 +517,7 @@ mod tests {
         Settings::export_all(&cfg).unwrap();
         View::export_all(&cfg).unwrap();
         Credits::export_all(&cfg).unwrap();
+        About::export_all(&cfg).unwrap();
         let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/bindings");
         let files = |dir: &Path| -> Vec<(String, String)> {
             let mut out: Vec<_> = fs::read_dir(dir)

@@ -50,3 +50,10 @@ For each app, use a disposable draft and select only “fix the login bug” bet
 - **Project notes.** Confirm the project switcher is hidden in the popup when no projects exist. Open **Settings › Spellbook › Projects**, add a project (check the 1 to 40 character unique name rule and 20-project cap), save notes up to 600 characters, and confirm the review age shows today and flags notes older than 90 days. Switch projects from the popup and verify the selection persists after restarting and refreshes the rewrite. Remove the active project and verify the active choice clears.
 - **Provider privacy.** In **Settings**, confirm **Provider privacy** defaults to denying data collection. Switch between denying data collection, zero data retention and allowing any provider, quit and reopen, and confirm the setting persists. If a selected model has no provider matching zero data retention (404), confirm the error explains that no provider meets the privacy setting and where to change it, without silently falling back.
 - **Layout and keyboard.** On both macOS and Windows, in light and dark themes, open a crowded popup with attached evidence, assumptions, and clarifying questions. Confirm every panel scrolls cleanly inside the popup and action buttons remain reachable by mouse and keyboard.
+
+## Manual checks for updates and About (macOS and Windows)
+
+- Choose **About Spellcraft** and **Check for Updates…** from the menu bar or tray. Confirm the version, each link and **Copy Version Info**.
+- **macOS:** before publishing, install the previous public version, publish the update to a test feed or prerelease copy, and choose **Install Update**. Confirm the download is refused when it was signed with another key, and that Spellcraft restarts once on the new version with Accessibility access and the saved key still working.
+- **Windows installer:** confirm **Download update** opens the release page.
+- **Microsoft Store copy:** confirm the menu item and **Open Microsoft Store** open Spellcraft's Store page, and that **Check automatically** isn't shown.

@@ -100,8 +100,16 @@ pub trait Desktop: Send + Sync {
         None
     }
 
+    /// Opens a web page in the browser, or a page in a system app.
+    fn open_url(&self, url: &str);
+    /// The app's Microsoft Store page, when the Store installed this copy.
+    fn store_page(&self) -> Option<&'static str> {
+        None
+    }
     /// Opens OpenRouter's key page in the browser.
-    fn open_key_page(&self);
+    fn open_key_page(&self) {
+        self.open_url("https://openrouter.ai/settings/keys")
+    }
     /// Whether a key is saved. Never reads the key itself.
     fn has_key(&self) -> bool;
     /// The saved key. Slow on some systems: call off the main thread.
@@ -195,7 +203,7 @@ pub mod fake {
         fn place(&self, _: &WebviewWindow, _: f64, _: f64) {}
         fn show_unfocused(&self, _: &WebviewWindow) {}
         fn hide(&self, _: &WebviewWindow) {}
-        fn open_key_page(&self) {}
+        fn open_url(&self, _: &str) {}
         fn has_key(&self) -> bool {
             self.state().key.is_some()
         }

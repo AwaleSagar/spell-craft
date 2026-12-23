@@ -23,6 +23,7 @@ test.beforeEach(async ({ page }) => {
       gaps: true,
       credits: false,
       data_policy: "no_collection",
+      update_checks: true,
       today: 20810,
       projects: [],
       active_project: "",
@@ -56,6 +57,19 @@ test.beforeEach(async ({ page }) => {
           return w.creditResult;
         }
         if (cmd === "settings") return { ...state };
+        if (cmd === "about")
+          return {
+            version: "0.3.0",
+            system: windows ? "Windows 11 (x86_64)" : "macOS 27.3 (aarch64)",
+            store: false,
+            installs: !windows,
+            update: { phase: "idle", version: "", percent: null, error: "" },
+            ...w.about_info,
+          };
+        if (cmd === "about_action") {
+          (w.aboutActions ??= []).push(args.action);
+          return;
+        }
         if (cmd === "configure") {
           const { action, value } = args;
           w.configs.push({ action, value });
@@ -1755,3 +1769,131 @@ for (const platform of ["mac", "windows"]) {
     });
   }
 }
+
+test("Check for Updates and About on macOS", async ({ page }, info) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Continue to Settings" }).click();
+  const update = (phase: string, change: object = {}) =>
+    page.evaluate((payload) => (window as any).update({ payload }), {
+      phase,
+      version: "",
+      percent: null,
+      error: "",
+      ...change,
+    });
+  const actions = () => page.evaluate(() => (window as any).aboutActions);
+  const status = page.locator("section.row", { hasText: "Software Update" });
+
+  await expect(status).toContainText("You have version 0.3.0.");
+  await status.getByRole("button", { name: "Check for Updates" }).click();
+  await update("checking");
+  await expect(status.getByRole("button")).toBeDisabled();
+  await update("current");
+  await expect(status).toContainText("Version 0.3.0 is the latest version.");
+
+  await update("available", { version: "0.4.0" });
+  await expect(status).toContainText("Version 0.4.0 is available.");
+  await status.getByRole("button", { name: "See what’s new" }).click();
+  await status.getByRole("button", { name: "Install Update" }).click();
+  await update("installing", { version: "0.4.0", percent: 40 });
+  await expect(status).toContainText("Downloading version 0.4.0… 40%");
+  await expect(status.getByRole("button")).toBeDisabled();
+
+  await update("failed", { version: "0.4.0", error: "Couldn’t install." });
+  await expect(status).toContainText("Couldn’t install.");
+  await status.getByRole("button", { name: "Open the download page" }).click();
+  await status.getByRole("button", { name: "Try Again" }).click();
+  await update("ready", { version: "0.4.0" });
+  await status.getByRole("button", { name: "Restart Now" }).click();
+  await update("failed", { error: "Couldn’t check." });
+  await status.getByRole("button", { name: "Check for Updates" }).click();
+  expect(await actions()).toEqual([
+    "check",
+    "update_notes",
+    "install",
+    "update_notes",
+    "install",
+    "restart",
+    "check",
+  ]);
+
+  await page
+    .getByRole("switch", { name: "Check for updates automatically" })
+    .click();
+  expect(await page.evaluate(() => (window as any).configs.at(-1))).toEqual({
+    action: "update_checks",
+    value: "false",
+  });
+
+  await update("available", { version: "0.4.0" });
+  await page.getByRole("button", { name: "About…" }).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath("settings-updates.png") });
+  await page.getByRole("button", { name: "About…" }).click();
+  await expect(page.getByRole("heading", { name: "Spellcraft" })).toBeVisible();
+  await expect(page.getByText("macOS 27.3 (aarch64)")).toBeVisible();
+  await page.screenshot({ path: info.outputPath("about.png") });
+  for (const name of ["Website", "Release Notes", "Privacy", "Support"])
+    await page.getByRole("button", { name, exact: true }).click();
+  await page.getByRole("button", { name: "Copy Version Info" }).click();
+  await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
+  expect((await actions()).slice(-5)).toEqual([
+    "website",
+    "notes",
+    "privacy",
+    "support",
+    "copy",
+  ]);
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByText("Provider privacy")).toBeVisible();
+});
+
+test("the menu opens About during setup", async ({ page }) => {
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Set up Spellcraft" }),
+  ).toBeVisible();
+  await page.evaluate(() => (window as any).about({ payload: null }));
+  await expect(
+    page.getByText("Version 0.3.0", { exact: false }).first(),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Set up Spellcraft" }),
+  ).toBeVisible();
+});
+
+test("Windows downloads updates or leaves them to the Store", async ({
+  page,
+}, info) => {
+  await page.goto("/?windows");
+  await page.getByRole("button", { name: "Continue to Settings" }).click();
+  const row = page.locator("section.row", { hasText: "Software update" });
+  await page.evaluate(() =>
+    (window as any).update({
+      payload: {
+        phase: "available",
+        version: "0.4.0",
+        percent: null,
+        error: "",
+      },
+    }),
+  );
+  await expect(
+    row.getByRole("button", { name: "Download update" }),
+  ).toBeVisible();
+  await page.evaluate(() => (window as any).about({ payload: null }));
+  await page.screenshot({ path: info.outputPath("about-windows.png") });
+
+  await page.addInitScript(() => {
+    (window as any).about_info = { store: true };
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Continue to Settings" }).click();
+  await row.getByRole("button", { name: "Open Microsoft Store" }).click();
+  expect(await page.evaluate(() => (window as any).aboutActions)).toEqual([
+    "store",
+  ]);
+  await expect(
+    page.getByRole("switch", { name: "Check for updates automatically" }),
+  ).toHaveCount(0);
+});

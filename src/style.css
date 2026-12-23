@@ -208,6 +208,45 @@ header > *:not(button) {
   color: var(--red);
 }
 
+/* About */
+.about {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  line-height: 18px;
+}
+.about > p {
+  color: var(--secondary);
+}
+.about img {
+  width: 64px;
+  height: 64px;
+  margin-top: 12px;
+}
+.about h1 {
+  margin: 8px 0 2px;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 600;
+}
+.about .group {
+  align-self: stretch;
+  margin: 20px 40px;
+  text-align: left;
+}
+.about nav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 20px;
+  margin-bottom: 20px;
+}
+.about .copyright {
+  margin-top: 16px;
+  font-size: 11px;
+}
+
 /* Push buttons */
 .push {
   height: 24px;

@@ -30,29 +30,61 @@ version overwrites those files and can produce different hashes.
 npm ci
 rustup install
 rustup target add x86_64-pc-windows-gnu
-APPLE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" npm run release:prepare
+APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)" npm run release:prepare
 ```
 
-Use the same Mac certificate as the previous release so that users keep their
-Accessibility access. `security find-identity -v -p codesigning` lists yours.
-Without the variable the Mac app is ad hoc signed, and the script says so.
+The Mac release needs a **Developer ID Application** certificate, which comes
+with a paid Apple Developer membership. Create it in Xcode under **Settings ›
+Accounts › Manage Certificates**. `security find-identity -v -p codesigning`
+lists yours. Use the same one for every release so that users keep their
+Accessibility access.
 
-This rebuilds both installers, checks the Mac signature, Hardened Runtime
-and DMG, and runs SignTool on Windows. No GitHub upload happens here.
+Save a notarization login once. The command asks for your Apple ID, an
+app-specific password and your team ID, and stores them in your Keychain.
+
+```sh
+xcrun notarytool store-credentials spellcraft-notary
+```
+
+**Create the update key** once. Installed copies accept an update only if this key
+signed it. Choose a password when asked.
+
+```sh
+npm run tauri -- signer generate -w ~/.tauri/spellcraft-updater.key
+```
+
+Copy the contents of `~/.tauri/spellcraft-updater.key.pub` into
+`plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and commit it. Never
+commit the private key. Back it up with its password: if you lose either, installed
+copies can't accept your updates, and users have to download the next version
+themselves. The build asks for the password, or reads
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Set `TAURI_SIGNING_PRIVATE_KEY_PATH` if the
+key is somewhere else.
+
+To use a login saved under another name, set `APPLE_NOTARY_PROFILE`. The script
+checks the certificate and login before building, then notarizes and staples both
+the app and the DMG. If Apple rejects a file, it prints Apple's log and stops.
+`release:prepare`, `release:draft` and `release:verify` refuse a DMG that isn't
+signed, notarized and stapled.
+
+This rebuilds both installers, checks the Mac signature, Hardened Runtime,
+notarization and DMG, and runs SignTool on Windows. No GitHub upload happens here.
 In the ignored `release/vX.Y.Z/` directory, review `notes.md` and check that
 `commit.txt` matches `git rev-parse HEAD`. Run `shasum -a 256 -c SHA256SUMS`
-inside that directory. The three release assets are
+inside that directory. The five release assets are
 
 | Asset | Purpose |
 | --- | --- |
-| `Spellcraft_X.Y.Z_arm64.dmg` | macOS 12+ on Apple silicon, Apple Development certificate, unnotarized |
+| `Spellcraft_X.Y.Z_arm64.dmg` | macOS 12+ on Apple silicon, Developer ID certificate, notarized |
 | `Spellcraft_X.Y.Z_x64-setup.exe` | Windows 10/11 x64 NSIS setup, development certificate |
 | `SHA256SUMS` | One SHA-256 per installer |
+| `Spellcraft_X.Y.Z_arm64.app.tar.gz` | The signed update that **Check for Updates** installs on macOS |
+| `latest.json` | The version and signature that installed copies read |
 
 Checksums detect changed downloads. They don't establish publisher identity.
-These builds can trigger OS warnings. For publicly trusted distribution,
-use Apple Developer ID signing and notarization, and a trusted, timestamped
-Windows code signature. Update the installation notes if signing changes.
+The Windows installer can still trigger a publisher warning. For publicly
+trusted distribution, it needs a trusted, timestamped code signature. Update the
+installation notes if signing changes.
 
 Test the actual installers on each platform before publication. Check the
 version, first launch, tray or menu bar, shortcut and settings after restart.
@@ -94,4 +126,8 @@ When ready, open the verified draft in [Releases](https://github.com/AwaleSagar/
 review the notes, target and assets, then choose **Publish release**. This
 creates the version tag. Confirm the tag points to the staged commit with
 `git ls-remote --tags origin "refs/tags/$tag"` and repeat the download check.
-Downloads inherit the repository's visibility.
+Downloads inherit the repository's visibility. **Check for Updates** reads
+`latest.json` from the newest published release that isn't a prerelease, so it
+works only while the repository is public. Publishing offers the update to everyone.
+Before that, update an installed copy of the previous version to check that the
+update installs and restarts.

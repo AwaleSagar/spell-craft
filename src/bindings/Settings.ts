@@ -85,4 +85,8 @@ active_project: string,
 /**
  * OpenRouter provider data handling requirement.
  */
-data_policy: DataPolicy, };
+data_policy: DataPolicy, 
+/**
+ * Look for a new version once a day.
+ */
+update_checks: boolean, };

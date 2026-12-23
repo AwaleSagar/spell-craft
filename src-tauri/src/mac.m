@@ -1016,9 +1016,7 @@ bool sc_delete_key(void) {
     return status == errSecSuccess || status == errSecItemNotFound;
 }
 
-void sc_link(bool key) {
-    NSString *url =
-        key ? @"https://openrouter.ai/settings/keys"
-            : @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+void sc_open_url(const char *url) {
+    NSURL *target = [NSURL URLWithString:@(url)];
+    if (target) [NSWorkspace.sharedWorkspace openURL:target];
 }

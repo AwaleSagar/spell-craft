@@ -83,6 +83,9 @@ APPLE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" npm run package
 You need to grant access once more after switching from ad hoc signing. macOS may
 also ask to let the newly signed app use your saved OpenRouter key.
 
+A **Developer ID Application** certificate makes the same command notarize the
+build with Apple, for sharing with other people. See [the release guide](docs/releasing.md#build-and-test).
+
 ## Propose the change
 
 - For a bug, include the OS, app version, steps, expected result and actual result. Remove private drafts and credentials from logs and screenshots. Never commit keys, certificates or `.env.local`.
